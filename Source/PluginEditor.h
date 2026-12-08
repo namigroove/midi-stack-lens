@@ -56,6 +56,7 @@ private:
         int rank;      // 押したとき、自分より低く押さえていた音の数(積み順)
         double start;  // 秒
         double end;    // 秒。押している間は -1
+        int role = 0;  // コードの中の役割(配色A/B/C用): 0=R 1=3rd 2=5th 3=7th 4=テンション
     };
 
     struct ChordLabel
@@ -128,7 +129,11 @@ private:
     juce::String chordText (const msl::ChordResult&) const;
     juce::String romanText (const msl::ChordResult&) const;
     juce::String keyText() const;
-    juce::Colour colourFor (int note, int rank, int vel) const;
+    juce::Colour colourFor (int note, int rank, int vel, int role = 0) const;
+    int roleOf (const msl::ChordResult&, int note) const;
+    bool paletteOn() const { return choiceOf (pPalette) != 0; }
+    juce::Colour paletteColour (int role) const;
+    void paintMascot (juce::Graphics&, juce::Rectangle<float> area);
     juce::Colour functionColour (const juce::String& fn) const;
 
     juce::Rectangle<float> paintPanel (juce::Graphics&, juce::Rectangle<float>, char letter,
@@ -171,6 +176,8 @@ private:
     std::atomic<float>* pTheme;
     std::atomic<float>* pScaleHint;
     std::atomic<float>* pRecFollow;
+    std::atomic<float>* pPalette;
+    int appliedPalette = 0;
 
     Theme theme;
     bool dark = false;
@@ -269,7 +276,7 @@ private:
     };
     AppLookAndFeel lnf;
 
-    juce::ComboBox cbNotation, cbAccidental, cbKey, cbKeyLabels, cbRange, cbWindow, cbColor, cbTheme;
+    juce::ComboBox cbNotation, cbAccidental, cbKey, cbKeyLabels, cbRange, cbWindow, cbColor, cbPalette, cbTheme;
     juce::ToggleButton tbDegrees, tbHistory, tbScale;
     std::vector<std::unique_ptr<ComboAttach>> comboAttachments;
     std::unique_ptr<ButtonAttach> degreesAttachment, historyAttachment, scaleAttachment;
@@ -278,6 +285,7 @@ private:
 
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<VideoExporter> exporter;
+    std::unique_ptr<juce::Component> guru;  // 書き出し中の窓に出すマスコット(窓より先に宣言 = 後に消える)
     std::unique_ptr<juce::AlertWindow> progressWindow;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MidiStackLensEditor)

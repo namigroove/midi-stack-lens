@@ -38,7 +38,10 @@ juce_add_plugin(MidiStackLens
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
 # 画面のフォント(マルミーニャ)を実行ファイルに埋め込む
-juce_add_binary_data(MslFonts SOURCES assets/x12y12pxMaruMinya.ttf)
+# 同じ BinaryData に、マスコット(ぐるぐる)のコマも入れる
+file(GLOB MSL_GURU_FRAMES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/guru/guru_*.png)
+list(SORT MSL_GURU_FRAMES)
+juce_add_binary_data(MslFonts SOURCES assets/x12y12pxMaruMinya.ttf ${MSL_GURU_FRAMES})
 set_target_properties(MslFonts PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 target_sources(MidiStackLens PRIVATE

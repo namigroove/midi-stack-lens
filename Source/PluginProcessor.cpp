@@ -36,6 +36,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MidiStackLensProcessor::crea
     layout.add (choice ("range", "鍵盤の範囲", { "鍵盤 88", "鍵盤 61", "鍵盤 49", "鍵盤 37" }, 0));
     layout.add (choice ("window", "履歴の長さ", { "履歴 2拍", "履歴 4拍", "履歴 8拍", "履歴 16拍" }, 2));
     layout.add (choice ("colorMode", "色の付け方", { "色 積み順", "色 音名", "色 強さ", "色 スケール" }, 0));
+    layout.add (choice ("palette", "配色", { "配色 標準", "配色 A くすみ", "配色 B インダスト", "配色 C ネオン" }, 0));
     layout.add (choice ("theme", "テーマ", { "テーマ ライト", "テーマ ダーク" }, 0));
 
     layout.add (std::make_unique<juce::AudioParameterBool> (

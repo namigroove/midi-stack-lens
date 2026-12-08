@@ -21,6 +21,52 @@ juce::Typeface::Ptr appTypeface()
     return tf;
 }
 
+// ---- マスコット(ぐるぐる)。150x150 の 81 コマで 1 周(元は 5.4 秒) ----
+constexpr int kGuruFrames = 81;
+constexpr double kGuruSeconds = 5.4;  // 元の速さ(書き出し中の窓)
+constexpr double kGuruBeats = 4.0;    // 五度圏の中: 4 拍で 1 周(BPM に合わせて速さが変わる)
+
+const juce::Image& guruFrame (int i)
+{
+    static std::array<juce::Image, (size_t) kGuruFrames> cache;
+    i = ((i % kGuruFrames) + kGuruFrames) % kGuruFrames;
+    auto& img = cache[(size_t) i];
+    if (! img.isValid())
+    {
+        const auto name = "guru_" + juce::String (i).paddedLeft ('0', 3) + "_png";
+        int size = 0;
+        if (const auto* data = BinaryData::getNamedResource (name.toRawUTF8(), size))
+            img = juce::ImageFileFormat::loadFrom (data, (size_t) size);
+    }
+    return img;
+}
+
+// 書き出し中の窓に置く、動くマスコット
+class GuruComponent : public juce::Component, private juce::Timer
+{
+public:
+    GuruComponent()
+    {
+        setSize (96, 96);
+        setOpaque (false);
+        startTimerHz (30);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const double t = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const auto& img = guruFrame ((int) (std::fmod (t, kGuruSeconds) / kGuruSeconds * kGuruFrames));
+        if (img.isValid())
+        {
+            g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);  // ドット絵なのでにじませない
+            g.drawImage (img, getLocalBounds().toFloat());
+        }
+    }
+
+private:
+    void timerCallback() override { repaint(); }
+};
+
 juce::Font makeFont (float height)
 {
     const auto tf = appTypeface();
@@ -82,6 +128,7 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
     pTheme        = s.getRawParameterValue ("theme");
     pScaleHint    = s.getRawParameterValue ("scaleHint");
     pRecFollow    = s.getRawParameterValue ("recFollow");
+    pPalette      = s.getRawParameterValue ("palette");
 
     applyTheme (choiceOf (pTheme) == 1);
 
@@ -115,6 +162,10 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
     if (demo && juce::SystemStats::getEnvironmentVariable ("MSL_DEMO_THEME", {}) == "dark")
         if (auto* themeParam = proc.apvts.getParameter ("theme"))
             themeParam->setValueNotifyingHost (1.0f);
+    if (demo)  // 画面確認用: MSL_DEMO_PALETTE=0..3
+        if (const auto pal = juce::SystemStats::getEnvironmentVariable ("MSL_DEMO_PALETTE", {}); pal.isNotEmpty())
+            if (auto* palParam = proc.apvts.getParameter ("palette"))
+                palParam->setValueNotifyingHost (palParam->convertTo0to1 ((float) pal.getIntValue()));
     demoStart = now + 0.5;
 
     startTimerHz (60);
@@ -280,6 +331,22 @@ void MidiStackView::applyTheme (bool wantDark)
         t.rollLine    = juce::Colour (0xff1d2433).withAlpha (0.07f);
         for (int i = 0; i < 7; ++i)
             t.rank[i] = juce::Colour (kRankLight[i]);
+    }
+
+    // 配色A/B/C: 黒鍵はどれも無彩色の #1F1F22。C(ネオン)のダークは背景を #141416 系にする
+    appliedPalette = choiceOf (pPalette);
+    if (appliedPalette != 0)
+    {
+        t.blackKey = juce::Colour (0xff1f1f22);
+        if (appliedPalette == 3 && dark)
+        {
+            t.bgTop      = juce::Colour (0xff141416);
+            t.bgBottom   = juce::Colour (0xff18181b);
+            t.panel      = juce::Colour (0xff1b1b1f);
+            t.rollTop    = juce::Colour (0xff141416);
+            t.rollBottom = juce::Colour (0xff18181b);
+            t.keyLine    = juce::Colour (0xff0b0b0d);
+        }
     }
 }
 
@@ -452,8 +519,51 @@ juce::String MidiStackView::keyText() const
     return noteName (key.tonicPc) + (key.minor ? " min" : " maj");
 }
 
-juce::Colour MidiStackView::colourFor (int note, int rank, int vel) const
+// コードの中の役割: 0 = ルート, 1 = 3度, 2 = 5度, 3 = 7度(6も), 4 = それ以外(テンション)
+int MidiStackView::roleOf (const msl::ChordResult& ch, int note) const
 {
+    const auto& d = ch.degree[(size_t) (note % 12)];
+    if (d.empty() || d == "R")
+        return 0;
+    if (d == "3" || d == u8 ("♭3"))
+        return 1;
+    if (d == "5" || d == u8 ("♭5") || d == u8 ("♯5"))
+        return 2;
+    if (d == "7" || d == u8 ("♭7") || d == "6")
+        return 3;
+    return 4;
+}
+
+juce::Colour MidiStackView::paletteColour (int role) const
+{
+    role = juce::jlimit (0, 4, role);
+    switch (choiceOf (pPalette))
+    {
+        case 1:  // A くすみパステル(テンションの紫は追加)
+        {
+            static const juce::uint32 c[5] = { 0xffe06d53, 0xff4e9f8b, 0xff5b85aa, 0xffd4a359, 0xffa07bb5 };
+            return juce::Colour (c[role]);
+        }
+        case 2:  // B インダストリアル(7度はダークのとき明るくする。テンションの水色は追加)
+        {
+            static const juce::uint32 c[5] = { 0xffff4f00, 0xff0070f3, 0xff71717a, 0xff18181b, 0xff7db2ff };
+            if (role == 3 && dark)
+                return juce::Colour (0xffe4e4e7);
+            return juce::Colour (c[role]);
+        }
+        default:  // C ネオン(テンションの緑は追加)
+        {
+            static const juce::uint32 c[5] = { 0xfff43f5e, 0xff38bdf8, 0xff818cf8, 0xfffbbf24, 0xff34d399 };
+            return juce::Colour (c[role]);
+        }
+    }
+}
+
+juce::Colour MidiStackView::colourFor (int note, int rank, int vel, int role) const
+{
+    if (paletteOn())
+        return paletteColour (role);
+
     switch (juce::jlimit (0, 3, choiceOf (pColor)))
     {
         case 0:  return theme.rank[(size_t) rank % 7];
@@ -508,7 +618,7 @@ void MidiStackView::apply (const MidiStackLensProcessor::MidiEvt& e, double now)
 
         held[(size_t) n] = e.vel;
         heldSince[(size_t) n] = now;
-        bars.push_back ({ n, (int) e.vel, rank, now, -1.0 });
+        bars.push_back ({ n, (int) e.vel, rank, now, -1.0, 0 });
         pcWeight[(size_t) (n % 12)] += 1.0;
     }
     else if (e.kind == 0)
@@ -539,6 +649,9 @@ void MidiStackView::updateChord (double now)
         changedAt = now;
         committed = false;
         cur = msl::detectChord (notes);
+        for (auto& b : bars)
+            if (b.end < 0.0)
+                b.role = roleOf (cur, b.note);
 
         snapLive = ! notes.empty();
         if (snapLive)
@@ -766,7 +879,7 @@ void MidiStackView::timerCallback()
         rebuildKeys();
 
     const bool wantDark = choiceOf (pTheme) == 1;
-    if (wantDark != dark)
+    if (wantDark != dark || choiceOf (pPalette) != appliedPalette)
     {
         applyTheme (wantDark);
         if (onThemeChanged)
@@ -1018,8 +1131,20 @@ void MidiStackView::paintRoll (juce::Graphics& g, double now)
 
         auto rect = juce::Rectangle<float> (kx[(size_t) b.note] + inset, yBot - h,
                                             kw[(size_t) b.note] - inset * 2.0f, h);
-        g.setColour (colourFor (b.note, b.rank, b.vel).withAlpha (alpha));
-        g.fillRoundedRectangle (rect, 2.0f);
+        const auto barCol = colourFor (b.note, b.rank, b.vel, b.role);
+        if (paletteOn())
+        {
+            // 半透明の面 + 同じ色の 1.5px の枠(グリッドや鍵盤の境目が透ける)
+            g.setColour (barCol.withAlpha (0.18f * alpha));
+            g.fillRoundedRectangle (rect, 2.0f);
+            g.setColour (barCol.withAlpha (alpha));
+            g.drawRoundedRectangle (rect.reduced (0.75f), 2.0f, 1.5f);
+        }
+        else
+        {
+            g.setColour (barCol.withAlpha (alpha));
+            g.fillRoundedRectangle (rect, 2.0f);
+        }
 
         // スケール外の音は枠で知らせる
         if (scaleOutline && ! msl::inScale (b.note % 12, key.tonicPc, key.minor))
@@ -1087,7 +1212,7 @@ void MidiStackView::paintKeyboard (juce::Graphics& g)
         const bool on = held[(size_t) n] != 0;
         const int pc = n % 12;
 
-        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n]) : theme.whiteKey);
+        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n], roleOf (cur, n)) : theme.whiteKey);
         g.fillRoundedRectangle (k, 2.0f);
 
         if (showScale && ! on && msl::inScale (pc, key.tonicPc, key.minor))
@@ -1125,9 +1250,9 @@ void MidiStackView::paintKeyboard (juce::Graphics& g)
         const bool on = held[(size_t) n] != 0;
         const int pc = n % 12;
 
-        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n]) : theme.blackKey);
+        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n], roleOf (cur, n)) : theme.blackKey);
         g.fillRoundedRectangle (k, 2.0f);
-        g.setColour (theme.keyLine.withAlpha (0.7f));
+        g.setColour (on && paletteOn() ? juce::Colours::white.withAlpha (0.35f) : theme.keyLine.withAlpha (0.7f));
         g.drawRoundedRectangle (k, 2.0f, 0.8f);
 
         if (showScale && ! on && msl::inScale (pc, key.tonicPc, key.minor))
@@ -1235,7 +1360,7 @@ void MidiStackView::paintChordPanel (juce::Graphics& g)
             const int n = snap.notes[(size_t) i];
             const int pc = n % 12;
             auto pill = juce::Rectangle<float> (x, y, pillW, pillH);
-            const auto col = colourFor (n, i, snap.vels[(size_t) i]);
+            const auto col = colourFor (n, i, snap.vels[(size_t) i], roleOf (snap.chord, n));
             const bool warn = v.lowIntervalWarning && (n == v.warnLow);
 
             g.setColour (col.withAlpha (0.16f * alpha));
@@ -1322,6 +1447,29 @@ void MidiStackView::paintChordPanel (juce::Graphics& g)
 }
 
 // ---- C: HARMONY / CIRCLE OF FIFTHS --------------------------------------------------
+// 再生中は DAW の位置(ppq)に合わせて、止まっているときは時計と BPM で回す。kGuruBeats 拍で 1 周
+void MidiStackView::paintMascot (juce::Graphics& g, juce::Rectangle<float> area)
+{
+    if (area.getWidth() < 12.0f)
+        return;
+
+    const auto t = transport();
+    double beats;
+    if (t.playing && t.ppq >= 0.0)
+        beats = t.ppq;
+    else
+        beats = clockNow() * juce::jlimit (30.0, 300.0, t.bpm) / 60.0;
+
+    const double phase = std::fmod (beats / kGuruBeats, 1.0);
+    const auto& img = guruFrame ((int) ((phase < 0.0 ? phase + 1.0 : phase) * kGuruFrames));
+    if (img.isValid())
+    {
+        g.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
+        g.setOpacity (1.0f);
+        g.drawImage (img, area);
+    }
+}
+
 void MidiStackView::paintHarmonyPanel (juce::Graphics& g)
 {
     juce::String meta;
@@ -1347,6 +1495,12 @@ void MidiStackView::paintHarmonyPanel (juce::Graphics& g)
 
     g.setColour (theme.faint.withMultipliedAlpha (1.5f));
     g.drawEllipse (cx - R, cy - R, R * 2.0f, R * 2.0f, 1.0f);
+
+    // 真ん中にマスコット(常時)。BPM に合わせて回る速さが変わる
+    {
+        const float m = juce::jmax (0.0f, (R - nodeR - 4.0f) * 2.0f * 1.25f);
+        paintMascot (g, { cx - m * 0.5f, cy - m * 0.5f, m, m });
+    }
 
     // 推定キーのダイアトニック7音は五度圏で隣り合う(IV 〜 VII)
     if (key.valid)
@@ -1595,7 +1749,7 @@ void MidiStackView::paintVelocityPanel (juce::Graphics& g)
         const float h = juce::jmax (2.0f, (float) v / 127.0f * slot.getHeight());
         auto bar = slot.reduced (juce::jmax (2.0f, slotW * 0.2f), 0.0f).withTop (slot.getBottom() - h);
 
-        g.setColour (colourFor (n, i, v).withAlpha (alpha));
+        g.setColour (colourFor (n, i, v, roleOf (snap.chord, n)).withAlpha (alpha));
         g.fillRoundedRectangle (bar, 3.0f);
 
         if (slotW >= 20.0f)
@@ -1938,6 +2092,7 @@ MidiStackLensEditor::MidiStackLensEditor (MidiStackLensProcessor& p)
     addCombo (cbRange, "range");
     addCombo (cbWindow, "window");
     addCombo (cbColor, "colorMode");
+    addCombo (cbPalette, "palette");
     addCombo (cbTheme, "theme");
 
     tbDegrees.setButtonText (juce::String::fromUTF8 ("度数"));
@@ -1970,6 +2125,7 @@ MidiStackLensEditor::~MidiStackLensEditor()
     if (progressWindow != nullptr)
         progressWindow->exitModalState (0);
     progressWindow.reset();
+    guru.reset();
     exporter.reset();
     chooser.reset();
     setLookAndFeel (nullptr);
@@ -2189,6 +2345,7 @@ void MidiStackLensEditor::runExport (std::shared_ptr<VideoRequest> req)
                                              if (safe->progressWindow != nullptr)
                                                  safe->progressWindow->exitModalState (-1);
                                              safe->progressWindow.reset();
+                                             safe->guru.reset();
                                              safe->exporter.reset();
                                              safe->showResult (ok, message);
                                          });
@@ -2197,6 +2354,8 @@ void MidiStackLensEditor::runExport (std::shared_ptr<VideoRequest> req)
     progressWindow = std::make_unique<juce::AlertWindow> (u8 ("書き出し中…"),
                                                           u8 ("画面を1コマずつ描いて、mp4 にしています。"),
                                                           juce::MessageBoxIconType::NoIcon, this);
+    guru = std::make_unique<GuruComponent>();
+    progressWindow->addCustomComponent (guru.get());
     progressWindow->addProgressBarComponent (exporter->progress);
     progressWindow->addButton (u8 ("キャンセル"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
     progressWindow->enterModalState (true,
@@ -2261,7 +2420,7 @@ void MidiStackLensEditor::resized()
 
     struct Item { juce::Component* c; float weight; };
     const Item items[] = { { &cbNotation, 86 }, { &cbAccidental, 82 }, { &cbKey, 72 },   { &cbKeyLabels, 100 },
-                           { &cbRange, 76 },    { &cbWindow, 84 },     { &cbColor, 96 }, { &cbTheme, 104 },
+                           { &cbRange, 76 },    { &cbWindow, 84 },     { &cbColor, 96 },   { &cbPalette, 112 }, { &cbTheme, 104 },
                            { &tbDegrees, 56 },  { &tbHistory, 92 },    { &tbScale, 80 } };
 
     const int gap = 4;
