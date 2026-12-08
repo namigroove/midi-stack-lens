@@ -48,11 +48,18 @@ private:
 
     void timerCallback() override;
     void renderFrame (int index);
+    void feedAudioUntil (double wavSeconds);
     void finish (bool ok, const juce::String& message);
 
     MidiStackLensProcessor& proc;
     Options opt;
     std::unique_ptr<MidiStackView> view;
+
+    // WAV を選んだとき: 動画の時刻に合わせて WAV を先へ読み進め、画面の下の帯(F〜I)に出す
+    std::unique_ptr<juce::AudioFormatReader> wavReader;
+    std::unique_ptr<msl::AudioAnalysis> audio;
+    juce::AudioBuffer<float> chunk;
+    juce::int64 audioFed = 0;  // WAV の先頭から、ここまで解析に入れた
     juce::File frameDir;
     juce::ThreadPool pool { 2 };
     std::unique_ptr<EncodeThread> encoder;

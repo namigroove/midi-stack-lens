@@ -106,6 +106,15 @@ private:
     std::vector<int> rev;
 };
 
+// 画面(MidiStackView)が読む、音の解析ひとまとめ。
+// ライブではプラグインが、動画の書き出しでは WAV から、同じものを埋める
+struct AudioAnalysis
+{
+    SampleRing ring;
+    LoudnessMeter loudness;
+    StereoMeter stereo;
+};
+
 // 瞬間値の LUFS → 画面用の文字("-14.2" / "--")
 inline bool lufsIsSilent (float v) { return v <= LoudnessMeter::kSilence + 0.01f; }
 }  // namespace msl

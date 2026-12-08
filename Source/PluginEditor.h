@@ -43,6 +43,8 @@ public:
     std::function<void()> onMidiClick, onVideoClick;
 
     // ---- 動画の書き出し(offline = true のとき) ----
+    // WAV から解析した音を、下の帯(F〜I)に出すとき、setSize より前に呼ぶ(呼ばなければ帯は出ない)
+    void setOfflineAudio (msl::AudioAnalysis* analysis, double sampleRate);
     void offlineBegin (const msl::Recording&);     // setSize の後に呼ぶ。状態を空にして先頭へ
     void offlineFrame (double t, double dt);       // 時刻 t までのイベントを反映して、表示を t にする
 
@@ -213,6 +215,9 @@ private:
     std::array<float, kSpecBins> specNow {}, specSmooth {}, specPeak {};
     float gonioGain = 1.0f;
     juce::AudioBuffer<float> demoBuf;  // MSL_DEMO=1 のときだけ使う
+    msl::AudioAnalysis* audioSrc = nullptr;  // 下の帯が読む解析(ライブ = プラグインの、書き出し = WAV から)
+    double offAudioRate = 48000.0;
+    double audioRate() const { return offline ? offAudioRate : proc.currentSampleRate(); }
     int scopeGain = 0;  // 0..3 → ×1 ×2 ×4 ×8
 
     // レイアウト

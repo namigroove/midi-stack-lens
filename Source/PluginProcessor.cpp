@@ -68,8 +68,8 @@ MidiStackLensProcessor::MidiStackLensProcessor()
 
     pRecFollow = apvts.getRawParameterValue ("recFollow");
 
-    loudness.prepare (44100.0);
-    stereo.prepare (44100.0);
+    audio.loudness.prepare (44100.0);
+    audio.stereo.prepare (44100.0);
 }
 
 void MidiStackLensProcessor::prepareToPlay (double sr, int)
@@ -77,8 +77,8 @@ void MidiStackLensProcessor::prepareToPlay (double sr, int)
     if (sr > 0.0)
         sampleRate.store (sr);
 
-    loudness.prepare (sampleRate.load());
-    stereo.prepare (sampleRate.load());
+    audio.loudness.prepare (sampleRate.load());
+    audio.stereo.prepare (sampleRate.load());
 }
 
 bool MidiStackLensProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -231,9 +231,9 @@ void MidiStackLensProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         const int n = buffer.getNumSamples();
         const float* l = buffer.getReadPointer (0);
         const float* r = buffer.getReadPointer (buffer.getNumChannels() > 1 ? 1 : 0);
-        audioRing.write (l, r, n);
-        loudness.process (l, r, n);
-        stereo.process (l, r, n);
+        audio.ring.write (l, r, n);
+        audio.loudness.process (l, r, n);
+        audio.stereo.process (l, r, n);
     }
 
     // ---- 再生位置・テンポ ----

@@ -49,9 +49,7 @@ public:
 
     // ---- 音の解析(入ってきた音をそのまま素通しして、横で測る) ----
     // オーディオスレッドが書き、画面が読む。音の入力がつながっていないときは無音として扱う
-    msl::SampleRing audioRing;
-    msl::LoudnessMeter loudness;
-    msl::StereoMeter stereo;
+    msl::AudioAnalysis audio;
     double currentSampleRate() const { return sampleRate.load(); }
 
     // 画面確認用(MSL_DEMO=1)。true のあいだ、音の入力のかわりに合成した音を流して測る

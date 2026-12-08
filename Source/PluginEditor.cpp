@@ -85,6 +85,13 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
 
     applyTheme (choiceOf (pTheme) == 1);
 
+    // 音の解析の作業用(ライブも書き出しも使う)
+    ringL.assign ((size_t) kRingRead, 0.0f);
+    ringR.assign ((size_t) kRingRead, 0.0f);
+    monoMix.assign ((size_t) kRingRead, 0.0f);
+    specSmooth.fill (-120.0f);
+    specPeak.fill (-120.0f);
+
     setOpaque (true);
     if (offline)
         return;  // 書き出し用: タイマーも、ライブのMIDIの引き継ぎも使わない
@@ -100,11 +107,7 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
     }
     updateChord (now + 1.0);
 
-    ringL.assign ((size_t) kRingRead, 0.0f);
-    ringR.assign ((size_t) kRingRead, 0.0f);
-    monoMix.assign ((size_t) kRingRead, 0.0f);
-    specSmooth.fill (-120.0f);
-    specPeak.fill (-120.0f);
+    audioSrc = &proc.audio;
 
     demo = juce::SystemStats::getEnvironmentVariable ("MSL_DEMO", {}) == "1";
     if (demo)
@@ -146,6 +149,12 @@ MidiStackView::Transport MidiStackView::transport() const
     return t;
 }
 
+void MidiStackView::setOfflineAudio (msl::AudioAnalysis* analysis, double sampleRate)
+{
+    audioSrc = analysis;
+    offAudioRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+}
+
 void MidiStackView::offlineBegin (const msl::Recording& rec)
 {
     offRec = &rec;
@@ -171,6 +180,10 @@ void MidiStackView::offlineBegin (const msl::Recording& rec)
     changedAt = 0.0;
     cur = {};
 
+    specSmooth.fill (-120.0f);
+    specPeak.fill (-120.0f);
+    gonioGain = 1.0f;
+
     applyTheme (choiceOf (pTheme) == 1);
     rebuildKeys();
 }
@@ -189,6 +202,9 @@ void MidiStackView::offlineFrame (double t, double dt)
         apply ({ e.note, e.vel, e.kind }, e.sec);
     }
     stepModel (t, dt);
+
+    if (audioSrc != nullptr)
+        updateAudio (dt);  // 書き出しでは、呼び出し側が時刻 t までの音を audioSrc に入れてある
 }
 
 void MidiStackView::stepModel (double now, double dt)
@@ -271,25 +287,43 @@ void MidiStackView::resized()
 {
     auto b = getLocalBounds().toFloat().reduced (12.0f, 8.0f);
     const float gap = 10.0f;
-    const float audioH = 136.0f;  // 音を測る帯(F〜I)。動画の書き出し(offline)には入れない
-    const float totalH = b.getHeight() - (offline ? 0.0f : audioH + gap);
+    const float audioH = 136.0f;  // 音を測る帯(F〜I)の1段ぶん
+    const bool showAudio = audioSrc != nullptr;
+    const bool narrow = getWidth() < 900;  // 縦動画など、横が狭いときは2段にする
+    const float audioBlockH = ! showAudio ? 0.0f : (narrow ? audioH * 2.0f + gap : audioH);
+    const float totalH = b.getHeight() - (showAudio ? audioBlockH + gap : 0.0f);
 
     titleRect = b.removeFromTop (52.0f);
     b.removeFromTop (6.0f);
 
-    if (! offline)
+    if (showAudio)
     {
-        auto audio = b.removeFromBottom (audioH);
+        auto audio = b.removeFromBottom (audioBlockH);
         b.removeFromBottom (gap);
 
-        const float w = audio.getWidth() - gap * 3.0f;
-        panelF = audio.removeFromLeft (std::floor (w * 0.2f));
-        audio.removeFromLeft (gap);
-        panelG = audio.removeFromLeft (std::floor (w * 0.24f));
-        audio.removeFromLeft (gap);
-        panelH = audio.removeFromLeft (std::floor (w * 0.26f));
-        audio.removeFromLeft (gap);
-        panelI = audio;
+        if (narrow)
+        {
+            auto upper = audio.removeFromTop (audioH);
+            audio.removeFromTop (gap);
+            const float half = std::floor ((upper.getWidth() - gap) * 0.5f);
+            panelF = upper.removeFromLeft (half);
+            upper.removeFromLeft (gap);
+            panelG = upper;
+            panelH = audio.removeFromLeft (half);
+            audio.removeFromLeft (gap);
+            panelI = audio;
+        }
+        else
+        {
+            const float w = audio.getWidth() - gap * 3.0f;
+            panelF = audio.removeFromLeft (std::floor (w * 0.2f));
+            audio.removeFromLeft (gap);
+            panelG = audio.removeFromLeft (std::floor (w * 0.24f));
+            audio.removeFromLeft (gap);
+            panelH = audio.removeFromLeft (std::floor (w * 0.26f));
+            audio.removeFromLeft (gap);
+            panelI = audio;
+        }
     }
 
     // タイトルの右に 録音 / 連動 / MIDI / MP4 のチップ
@@ -695,7 +729,7 @@ void MidiStackView::mouseDown (const juce::MouseEvent& e)
     else if (clearChip.contains (e.position))
         clearHistory();
     else if (panelF.contains (e.position))
-        proc.loudness.resetMax();
+        audioSrc->loudness.resetMax();
     else if (panelH.contains (e.position))
         scopeGain = (scopeGain + 1) % 4;
 }
@@ -1582,12 +1616,12 @@ void MidiStackView::paintVelocityPanel (juce::Graphics& g)
 // ---- 音を測る帯(F〜I) --------------------------------------------------------------
 void MidiStackView::updateAudio (double dt)
 {
-    proc.audioRing.copyLatest (ringL.data(), ringR.data(), kRingRead);
+    audioSrc->ring.copyLatest (ringL.data(), ringR.data(), kRingRead);
 
     for (size_t i = 0; i < (size_t) kRingRead; ++i)
         monoMix[i] = 0.5f * (ringL[i] + ringR[i]);
 
-    analyzer.analyse (monoMix.data(), proc.currentSampleRate(), specNow.data(), kSpecBins);
+    analyzer.analyse (monoMix.data(), audioRate(), specNow.data(), kSpecBins);
 
     // 立ち上がりは速く、戻りはゆっくり。ピークの線はゆっくり落とす
     const float up = 1.0f - std::exp ((float) -dt / 0.03f);
@@ -1612,8 +1646,8 @@ void MidiStackView::paintLoudnessPanel (juce::Graphics& g)
 {
     auto c = paintPanel (g, panelF, 'F', "LOUDNESS", "LUFS");
 
-    const float mom = proc.loudness.momentary();
-    const float st = proc.loudness.shortTerm();
+    const float mom = audioSrc->loudness.momentary();
+    const float st = audioSrc->loudness.shortTerm();
 
     auto bar = c.removeFromBottom (8.0f);
     c.removeFromBottom (6.0f);
@@ -1637,8 +1671,8 @@ void MidiStackView::paintLoudnessPanel (juce::Graphics& g)
         g.drawText (juce::String ("MAX ") + (msl::lufsIsSilent (vmax) ? juce::String ("--") : juce::String (vmax, 1)),
                     r.removeFromTop (13.0f), juce::Justification::centredLeft, false);
     };
-    column (left, "MOMENTARY", mom, proc.loudness.momentaryMax());
-    column (c.withTrimmedLeft (4.0f), "SHORT-TERM", st, proc.loudness.shortTermMax());
+    column (left, "MOMENTARY", mom, audioSrc->loudness.momentaryMax());
+    column (c.withTrimmedLeft (4.0f), "SHORT-TERM", st, audioSrc->loudness.shortTermMax());
 
     // 瞬間のメーター(-60〜0 LUFS)と、短期の目印
     auto pos = [&] (float lufs) { return bar.getX() + juce::jlimit (0.0f, 1.0f, (lufs + 60.0f) / 60.0f) * bar.getWidth(); };
@@ -1660,8 +1694,8 @@ void MidiStackView::paintStereoPanel (juce::Graphics& g)
 {
     auto c = paintPanel (g, panelG, 'G', "STEREO", u8 ("L / R  ·  M / S"));
 
-    const float corr = proc.stereo.correlation();
-    const float bal = proc.stereo.balance();
+    const float corr = audioSrc->stereo.correlation();
+    const float bal = audioSrc->stereo.balance();
 
     // ゴニオメーター(左): 縦 = 左右の合計(モノ成分)、横 = 左右の差(広がり)
     const float side = std::min (c.getHeight(), c.getWidth() * 0.5f);
@@ -1862,7 +1896,7 @@ void MidiStackView::paint (juce::Graphics& g)
     paintProgressionPanel (g, now);
     paintVelocityPanel (g);
 
-    if (! offline)
+    if (audioSrc != nullptr)
     {
         paintLoudnessPanel (g);
         paintStereoPanel (g);
@@ -2044,7 +2078,8 @@ void MidiStackLensEditor::exportVideo()
 
             auto* w = new juce::AlertWindow (u8 ("動画(MP4)に書き出す"),
                                              u8 ("録音した演奏を、一定のコマ数で動画にします。\n"
-                                                 "音は、DAWで書き出したWAVを選ぶと合わせます。"),
+                                                 "音は、DAWで書き出したWAVを選ぶと合わせます。\n"
+                                                 "WAVを選ぶと、下の音の表示(ラウドネス・波形など)も動画に入ります。"),
                                              juce::MessageBoxIconType::NoIcon, safe.getComponent());
             w->addComboBox ("fmt", { u8 ("横  1920x1080 (16:9)"), u8 ("縦  1080x1920 (9:16)  SNS向け"),
                                      u8 ("正方形  1080x1080"), u8 ("横  1280x720") },
