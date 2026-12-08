@@ -26,17 +26,38 @@ constexpr int kGuruFrames = 81;
 constexpr double kGuruSeconds = 5.4;  // 元の速さ(書き出し中の窓)
 constexpr double kGuruBeats = 4.0;    // 五度圏の中: 4 拍で 1 周(BPM に合わせて速さが変わる)
 
-const juce::Image& guruFrame (int i)
+// なみぐるの青(#29ADFF とその濃淡)を、UI の青に置き換えて読み込む。白・黒・灰色はそのまま
+juce::Image recolouredGuru (const juce::Image& src, juce::Colour target)
 {
-    static std::array<juce::Image, (size_t) kGuruFrames> cache;
+    auto img = src.convertedToFormat (juce::Image::ARGB).createCopy();
+    juce::Image::BitmapData bd (img, juce::Image::BitmapData::readWrite);
+    for (int y = 0; y < bd.height; ++y)
+        for (int x = 0; x < bd.width; ++x)
+        {
+            auto c = bd.getPixelColour (x, y);
+            const int r = c.getRed(), g = c.getGreen(), b = c.getBlue();
+            if (c.getAlpha() == 0 || b < r + 40)
+                continue;
+            const float lum = (0.299f * (float) r + 0.587f * (float) g + 0.114f * (float) b) / 142.8f;
+            auto n = lum <= 1.0f ? target.withMultipliedBrightness (lum)
+                                 : target.interpolatedWith (juce::Colours::white, juce::jmin (1.0f, (lum - 1.0f) * 1.5f));
+            bd.setPixelColour (x, y, n.withAlpha (c.getAlpha()));
+        }
+    return img;
+}
+
+const juce::Image& guruFrame (int i, bool dark)
+{
+    static std::array<juce::Image, (size_t) kGuruFrames> cache[2];
     i = ((i % kGuruFrames) + kGuruFrames) % kGuruFrames;
-    auto& img = cache[(size_t) i];
+    auto& img = cache[dark ? 1 : 0][(size_t) i];
     if (! img.isValid())
     {
         const auto name = "guru_" + juce::String (i).paddedLeft ('0', 3) + "_png";
         int size = 0;
         if (const auto* data = BinaryData::getNamedResource (name.toRawUTF8(), size))
-            img = juce::ImageFileFormat::loadFrom (data, (size_t) size);
+            img = recolouredGuru (juce::ImageFileFormat::loadFrom (data, (size_t) size),
+                                  dark ? juce::Colour (0xff5b8cf5) : kBlue);
     }
     return img;
 }
@@ -45,7 +66,7 @@ const juce::Image& guruFrame (int i)
 class GuruComponent : public juce::Component, private juce::Timer
 {
 public:
-    GuruComponent()
+    explicit GuruComponent (bool darkTheme) : dark (darkTheme)
     {
         setSize (96, 96);
         setOpaque (false);
@@ -55,7 +76,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         const double t = juce::Time::getMillisecondCounterHiRes() * 0.001;
-        const auto& img = guruFrame ((int) (std::fmod (t, kGuruSeconds) / kGuruSeconds * kGuruFrames));
+        const auto& img = guruFrame ((int) (std::fmod (t, kGuruSeconds) / kGuruSeconds * kGuruFrames), dark);
         if (img.isValid())
         {
             g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);  // ドット絵なのでにじませない
@@ -65,6 +86,7 @@ public:
 
 private:
     void timerCallback() override { repaint(); }
+    bool dark;
 };
 
 juce::Font makeFont (float height)
@@ -1443,7 +1465,7 @@ void MidiStackView::paintMascot (juce::Graphics& g, juce::Rectangle<float> area)
         beats = clockNow() * juce::jlimit (30.0, 300.0, t.bpm) / 60.0;
 
     const double phase = std::fmod (beats / kGuruBeats, 1.0);
-    const auto& img = guruFrame ((int) ((phase < 0.0 ? phase + 1.0 : phase) * kGuruFrames));
+    const auto& img = guruFrame ((int) ((phase < 0.0 ? phase + 1.0 : phase) * kGuruFrames), dark);
     if (img.isValid())
     {
         g.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
@@ -1480,7 +1502,7 @@ void MidiStackView::paintHarmonyPanel (juce::Graphics& g)
 
     // 真ん中にマスコット(常時)。BPM に合わせて回る速さが変わる
     {
-        const float m = juce::jmax (0.0f, (R - nodeR - 4.0f) * 2.0f);
+        const float m = juce::jmax (0.0f, (R - nodeR - 4.0f) * 2.0f * 0.8f);
         paintMascot (g, { cx - m * 0.5f, cy - m * 0.5f, m, m });
     }
 
@@ -2335,7 +2357,7 @@ void MidiStackLensEditor::runExport (std::shared_ptr<VideoRequest> req)
     progressWindow = std::make_unique<juce::AlertWindow> (u8 ("書き出し中…"),
                                                           u8 ("画面を1コマずつ描いて、mp4 にしています。"),
                                                           juce::MessageBoxIconType::NoIcon, this);
-    guru = std::make_unique<GuruComponent>();
+    guru = std::make_unique<GuruComponent> (view.isDark());
     progressWindow->addCustomComponent (guru.get());
     progressWindow->addProgressBarComponent (exporter->progress);
     progressWindow->addButton (u8 ("キャンセル"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
