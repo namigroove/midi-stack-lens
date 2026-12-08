@@ -2104,6 +2104,9 @@ MidiStackLensEditor::MidiStackLensEditor (MidiStackLensProcessor& p)
     addAndMakeVisible (tbDegrees);
     addAndMakeVisible (tbHistory);
     addAndMakeVisible (tbScale);
+    tbPass.setButtonText (juce::String::fromUTF8 ("音を通す"));
+    addAndMakeVisible (tbPass);
+    passAttachment = std::make_unique<ButtonAttach> (proc.apvts, "passthrough", tbPass);
     degreesAttachment = std::make_unique<ButtonAttach> (proc.apvts, "degrees", tbDegrees);
     historyAttachment = std::make_unique<ButtonAttach> (proc.apvts, "chordHistory", tbHistory);
     scaleAttachment = std::make_unique<ButtonAttach> (proc.apvts, "scaleHint", tbScale);
@@ -2424,7 +2427,7 @@ void MidiStackLensEditor::resized()
     struct Item { juce::Component* c; float weight; };
     const Item items[] = { { &cbNotation, 86 }, { &cbAccidental, 82 }, { &cbKey, 72 },   { &cbKeyLabels, 100 },
                            { &cbRange, 76 },    { &cbWindow, 84 },     { &cbColor, 96 }, { &cbTheme, 104 },
-                           { &tbDegrees, 56 },  { &tbHistory, 92 },    { &tbScale, 80 } };
+                           { &tbDegrees, 56 },  { &tbHistory, 92 },    { &tbScale, 80 },    { &tbPass, 84 } };
 
     const int gap = 4;
     float total = 0.0f;

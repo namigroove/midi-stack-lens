@@ -93,6 +93,7 @@ private:
 
     std::atomic<double> sampleRate { 44100.0 };
     std::atomic<float>* pRecFollow = nullptr;
+    std::atomic<float>* pPassthrough = nullptr;
 
     juce::int64 demoSamples = 0;
     juce::uint32 demoNoise = 0x2468ace1u;

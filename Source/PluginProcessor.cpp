@@ -49,6 +49,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout MidiStackLensProcessor::crea
         juce::ParameterID { "scaleHint", 1 }, juce::String::fromUTF8 ("スケール"), true,
         juce::AudioParameterBoolAttributes().withAutomatable (false)));
 
+    // 音を出力へ素通しするか。切ると、入ってきた音は測るだけで、出力は無音にする
+    // (REAPER のインストゥルメントのように、ホストが入力の音を出力へ足す場合に、音が2倍になるのを避ける)
+    layout.add (std::make_unique<juce::AudioParameterBool> (
+        juce::ParameterID { "passthrough", 1 }, juce::String::fromUTF8 ("音を通す"), true,
+        juce::AudioParameterBoolAttributes().withAutomatable (false)));
+
     // 録音をDAWの再生・停止に連動させる
     layout.add (std::make_unique<juce::AudioParameterBool> (
         juce::ParameterID { "recFollow", 1 }, juce::String::fromUTF8 ("録音を再生に連動"), true,
@@ -67,6 +73,7 @@ MidiStackLensProcessor::MidiStackLensProcessor()
         v.store (0);
 
     pRecFollow = apvts.getRawParameterValue ("recFollow");
+    pPassthrough = apvts.getRawParameterValue ("passthrough");
 
     audio.loudness.prepare (44100.0);
     audio.stereo.prepare (44100.0);
@@ -235,6 +242,10 @@ void MidiStackLensProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         audio.loudness.process (l, r, n);
         audio.stereo.process (l, r, n);
     }
+
+    // 素通しを切っているときは、測ったあとで出力を無音にする
+    if (! demoAudio.load() && pPassthrough != nullptr && pPassthrough->load() < 0.5f)
+        buffer.clear();
 
     // ---- 再生位置・テンポ ----
     bool gotPosition = false;

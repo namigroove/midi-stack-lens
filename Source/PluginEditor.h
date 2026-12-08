@@ -275,9 +275,9 @@ private:
     AppLookAndFeel lnf;
 
     juce::ComboBox cbNotation, cbAccidental, cbKey, cbKeyLabels, cbRange, cbWindow, cbColor, cbTheme;
-    juce::ToggleButton tbDegrees, tbHistory, tbScale;
+    juce::ToggleButton tbDegrees, tbHistory, tbScale, tbPass;
     std::vector<std::unique_ptr<ComboAttach>> comboAttachments;
-    std::unique_ptr<ButtonAttach> degreesAttachment, historyAttachment, scaleAttachment;
+    std::unique_ptr<ButtonAttach> degreesAttachment, historyAttachment, scaleAttachment, passAttachment;
 
     MidiStackView view;
 
