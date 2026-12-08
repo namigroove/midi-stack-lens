@@ -35,7 +35,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MidiStackLensProcessor::crea
     layout.add (choice ("keyLabels", "鍵盤の音名", { "音名 Cだけ", "音名 全部", "音名 なし" }, 0));
     layout.add (choice ("range", "鍵盤の範囲", { "鍵盤 88", "鍵盤 61", "鍵盤 49", "鍵盤 37" }, 0));
     layout.add (choice ("window", "履歴の長さ", { "履歴 2拍", "履歴 4拍", "履歴 8拍", "履歴 16拍" }, 2));
-    layout.add (choice ("colorMode", "色の付け方", { "色 積み順", "色 音名", "色 強さ", "色 スケール" }, 0));
+    layout.add (choice ("colorMode", "色の付け方", { "色 役割", "色 音名", "色 強さ", "色 スケール" }, 0));
     layout.add (choice ("theme", "テーマ", { "テーマ ライト", "テーマ ダーク" }, 0));
 
     layout.add (std::make_unique<juce::AudioParameterBool> (
@@ -58,19 +58,85 @@ juce::AudioProcessorValueTreeState::ParameterLayout MidiStackLensProcessor::crea
 }
 
 MidiStackLensProcessor::MidiStackLensProcessor()
-    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+    : AudioProcessor (BusesProperties()
+                          .withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "STATE", createLayout())
 {
     for (auto& v : heldVel)
         v.store (0);
 
     pRecFollow = apvts.getRawParameterValue ("recFollow");
+
+    audio.loudness.prepare (44100.0);
+    audio.stereo.prepare (44100.0);
+}
+
+void MidiStackLensProcessor::prepareToPlay (double sr, int)
+{
+    if (sr > 0.0)
+        sampleRate.store (sr);
+
+    audio.loudness.prepare (sampleRate.load());
+    audio.stereo.prepare (sampleRate.load());
 }
 
 bool MidiStackLensProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     const auto out = layouts.getMainOutputChannelSet();
-    return out == juce::AudioChannelSet::stereo() || out == juce::AudioChannelSet::mono();
+    if (out != juce::AudioChannelSet::stereo() && out != juce::AudioChannelSet::mono())
+        return false;
+
+    // 音の入力は、使わない(なし)か、出力と同じ形のどちらか。音はそのまま素通しする
+    const auto in = layouts.getMainInputChannelSet();
+    return in.isDisabled() || in == out;
+}
+
+// 画面確認用の合成音: 4つの音を左右にちがう位置へ置いて、ゆっくり動かす + ときどきハイハット
+void MidiStackLensProcessor::fillDemoAudio (juce::AudioBuffer<float>& buf)
+{
+    static const double freqs[4] = { 130.81, 164.81, 196.00, 246.94 };
+    static const double pans[4] = { -0.85, -0.3, 0.35, 0.9 };
+
+    const double sr = sampleRate.load();
+    const double twoPi = 6.283185307179586;
+    const int n = buf.getNumSamples();
+    const int ch = buf.getNumChannels();
+
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = (double) (demoSamples + i) / sr;
+        const double pluck = std::exp (-1.1 * std::fmod (t, 2.0));
+        double l = 0.0, r = 0.0;
+
+        for (int k = 0; k < 4; ++k)
+        {
+            const double ph = twoPi * freqs[k] * t;
+            const double s = std::sin (ph + k) + 0.5 * std::sin (2.0 * ph + 2.0 * k) + 0.3 * std::sin (3.0 * ph);
+            const double p = pans[k] * std::cos (twoPi * 0.12 * t + k);
+            l += s * std::sqrt ((1.0 - p) * 0.5);
+            r += s * std::sqrt ((1.0 + p) * 0.5);
+        }
+
+        // ハイハットは左右でちがうノイズにして、ゴニオメーターに広がりが出るようにする
+        auto nextNoise = [this]
+        {
+            demoNoise ^= demoNoise << 13;
+            demoNoise ^= demoNoise >> 17;
+            demoNoise ^= demoNoise << 5;
+            return (double) demoNoise / 2147483648.0 - 1.0;
+        };
+        const double hatEnv = std::exp (-40.0 * std::fmod (t, 0.25)) * 0.12;
+        const double hatL = nextNoise() * hatEnv;
+        const double hatR = nextNoise() * hatEnv;
+
+        const double body = 0.35 + 0.65 * pluck;
+        if (ch > 0)
+            buf.setSample (0, i, (float) (l * 0.07 * body + hatL));
+        if (ch > 1)
+            buf.setSample (1, i, (float) (r * 0.07 * body + hatR));
+    }
+    demoSamples += n;
 }
 
 void MidiStackLensProcessor::push (MidiEvt e) noexcept
@@ -153,7 +219,22 @@ void MidiStackLensProcessor::startRecordingLocked (double bpmNow, bool hostPos, 
 void MidiStackLensProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
-    buffer.clear();  // 音は出さない。MIDIはそのまま素通し
+
+    // ---- 音: 入力がつながっているときは、そのまま素通しして横で測る。MIDIも素通し ----
+    if (demoAudio.load())
+        fillDemoAudio (buffer);
+    else if (getTotalNumInputChannels() == 0)
+        buffer.clear();  // 入力なし(出力は無音)
+
+    if (buffer.getNumChannels() > 0 && buffer.getNumSamples() > 0)
+    {
+        const int n = buffer.getNumSamples();
+        const float* l = buffer.getReadPointer (0);
+        const float* r = buffer.getReadPointer (buffer.getNumChannels() > 1 ? 1 : 0);
+        audio.ring.write (l, r, n);
+        audio.loudness.process (l, r, n);
+        audio.stereo.process (l, r, n);
+    }
 
     // ---- 再生位置・テンポ ----
     bool gotPosition = false;

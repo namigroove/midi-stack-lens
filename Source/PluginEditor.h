@@ -18,6 +18,11 @@
 //   C  HARMONY / CIRCLE  五度圏、音名の出現量、推定キー
 //   D  PROGRESSION       コード進行の履歴(クリックでコピー)
 //   E  VELOCITY          押さえた音ごとの強さのバランス
+// 入ってきた音を測る帯(下。動画の書き出しには入らない):
+//   F  LOUDNESS          ラウドネス(瞬間 / 短期 と最大。クリックで最大をリセット)
+//   G  STEREO            ゴニオメーター、左右の相関、パン
+//   H  SCOPE             波形(クリックで拡大率を切り替え)
+//   I  SPECTRUM          スペクトラム(ピークの線つき)
 class VideoExporter;
 
 class MidiStackView : public juce::Component, private juce::Timer
@@ -38,6 +43,8 @@ public:
     std::function<void()> onMidiClick, onVideoClick;
 
     // ---- 動画の書き出し(offline = true のとき) ----
+    // WAV から解析した音を、下の帯(F〜I)に出すとき、setSize より前に呼ぶ(呼ばなければ帯は出ない)
+    void setOfflineAudio (msl::AudioAnalysis* analysis, double sampleRate);
     void offlineBegin (const msl::Recording&);     // setSize の後に呼ぶ。状態を空にして先頭へ
     void offlineFrame (double t, double dt);       // 時刻 t までのイベントを反映して、表示を t にする
 
@@ -49,6 +56,7 @@ private:
         int rank;      // 押したとき、自分より低く押さえていた音の数(積み順)
         double start;  // 秒
         double end;    // 秒。押している間は -1
+        int role = 0;  // コードの中の役割(配色A/B/C用): 0=R 1=3rd 2=5th 3=7th 4=テンション
     };
 
     struct ChordLabel
@@ -121,7 +129,11 @@ private:
     juce::String chordText (const msl::ChordResult&) const;
     juce::String romanText (const msl::ChordResult&) const;
     juce::String keyText() const;
-    juce::Colour colourFor (int note, int rank, int vel) const;
+    juce::Colour colourFor (int note, int rank, int vel, int role = 0) const;
+    int roleOf (const msl::ChordResult&, int note) const;
+    bool paletteOn() const { return choiceOf (pColor) == 0; }  // 色の付け方 = 役割 のとき
+    juce::Colour paletteColour (int role) const;
+    void paintMascot (juce::Graphics&, juce::Rectangle<float> area);
     juce::Colour functionColour (const juce::String& fn) const;
 
     juce::Rectangle<float> paintPanel (juce::Graphics&, juce::Rectangle<float>, char letter,
@@ -137,6 +149,13 @@ private:
     void paintHarmonyPanel (juce::Graphics&);
     void paintProgressionPanel (juce::Graphics&, double now);
     void paintVelocityPanel (juce::Graphics&);
+
+    // ---- 音を測る帯(F〜I) ----
+    void updateAudio (double dt);
+    void paintLoudnessPanel (juce::Graphics&);
+    void paintStereoPanel (juce::Graphics&);
+    void paintScopePanel (juce::Graphics&);
+    void paintSpectrumPanel (juce::Graphics&);
 
     MidiStackLensProcessor& proc;
     const bool offline;
@@ -191,8 +210,24 @@ private:
     double demoStart = 0.0;
     int demoStep = -1;
 
+    // 音の解析(画面側)。processor の SampleRing から、60Hz で最新の音を読む
+    static constexpr int kRingRead = msl::SpectrumAnalyzer::kFft;  // 4096
+    static constexpr int kSpecBins = 96;
+    static constexpr int kScopeLen = 2048;   // 波形に出すサンプル数(48kHzで約43ms)
+    static constexpr int kGonioLen = 1024;
+    std::vector<float> ringL, ringR, monoMix;
+    msl::SpectrumAnalyzer analyzer;
+    std::array<float, kSpecBins> specNow {}, specSmooth {}, specPeak {};
+    float gonioGain = 1.0f;
+    juce::AudioBuffer<float> demoBuf;  // MSL_DEMO=1 のときだけ使う
+    msl::AudioAnalysis* audioSrc = nullptr;  // 下の帯が読む解析(ライブ = プラグインの、書き出し = WAV から)
+    double offAudioRate = 48000.0;
+    double audioRate() const { return offline ? offAudioRate : proc.currentSampleRate(); }
+    int scopeGain = 0;  // 0..3 → ×1 ×2 ×4 ×8
+
     // レイアウト
     juce::Rectangle<float> titleRect, panelA, panelB, panelC, panelD, panelE;
+    juce::Rectangle<float> panelF, panelG, panelH, panelI;
     juce::Rectangle<float> rollRect, keyRect;
     juce::Rectangle<float> copyChip, clearChip;
     juce::Rectangle<float> recChip, followChip, midChip, mp4Chip;
@@ -248,6 +283,7 @@ private:
 
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<VideoExporter> exporter;
+    std::unique_ptr<juce::Component> guru;  // 書き出し中の窓に出すマスコット(窓より先に宣言 = 後に消える)
     std::unique_ptr<juce::AlertWindow> progressWindow;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MidiStackLensEditor)

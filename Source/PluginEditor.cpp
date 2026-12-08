@@ -21,6 +21,74 @@ juce::Typeface::Ptr appTypeface()
     return tf;
 }
 
+// ---- マスコット(ぐるぐる)。150x150 の 81 コマで 1 周(元は 5.4 秒) ----
+constexpr int kGuruFrames = 81;
+constexpr double kGuruSeconds = 5.4;  // 元の速さ(書き出し中の窓)
+constexpr double kGuruBeats = 4.0;    // 五度圏の中: 4 拍で 1 周(BPM に合わせて速さが変わる)
+
+// なみぐるの青(#29ADFF とその濃淡)を、UI の青に置き換えて読み込む。白・黒・灰色はそのまま
+juce::Image recolouredGuru (const juce::Image& src, juce::Colour target)
+{
+    auto img = src.convertedToFormat (juce::Image::ARGB).createCopy();
+    juce::Image::BitmapData bd (img, juce::Image::BitmapData::readWrite);
+    for (int y = 0; y < bd.height; ++y)
+        for (int x = 0; x < bd.width; ++x)
+        {
+            auto c = bd.getPixelColour (x, y);
+            const int r = c.getRed(), g = c.getGreen(), b = c.getBlue();
+            if (c.getAlpha() == 0 || b < r + 40)
+                continue;
+            const float lum = (0.299f * (float) r + 0.587f * (float) g + 0.114f * (float) b) / 142.8f;
+            auto n = lum <= 1.0f ? target.withMultipliedBrightness (lum)
+                                 : target.interpolatedWith (juce::Colours::white, juce::jmin (1.0f, (lum - 1.0f) * 1.5f));
+            bd.setPixelColour (x, y, n.withAlpha (c.getAlpha()));
+        }
+    return img;
+}
+
+const juce::Image& guruFrame (int i, bool dark)
+{
+    static std::array<juce::Image, (size_t) kGuruFrames> cache[2];
+    i = ((i % kGuruFrames) + kGuruFrames) % kGuruFrames;
+    auto& img = cache[dark ? 1 : 0][(size_t) i];
+    if (! img.isValid())
+    {
+        const auto name = "guru_" + juce::String (i).paddedLeft ('0', 3) + "_png";
+        int size = 0;
+        if (const auto* data = BinaryData::getNamedResource (name.toRawUTF8(), size))
+            img = recolouredGuru (juce::ImageFileFormat::loadFrom (data, (size_t) size),
+                                  dark ? juce::Colour (0xff5b8cf5) : kBlue);
+    }
+    return img;
+}
+
+// 書き出し中の窓に置く、動くマスコット
+class GuruComponent : public juce::Component, private juce::Timer
+{
+public:
+    explicit GuruComponent (bool darkTheme) : dark (darkTheme)
+    {
+        setSize (96, 96);
+        setOpaque (false);
+        startTimerHz (30);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const double t = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const auto& img = guruFrame ((int) (std::fmod (t, kGuruSeconds) / kGuruSeconds * kGuruFrames), dark);
+        if (img.isValid())
+        {
+            g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);  // ドット絵なのでにじませない
+            g.drawImage (img, getLocalBounds().toFloat());
+        }
+    }
+
+private:
+    void timerCallback() override { repaint(); }
+    bool dark;
+};
+
 juce::Font makeFont (float height)
 {
     const auto tf = appTypeface();
@@ -85,6 +153,13 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
 
     applyTheme (choiceOf (pTheme) == 1);
 
+    // 音の解析の作業用(ライブも書き出しも使う)
+    ringL.assign ((size_t) kRingRead, 0.0f);
+    ringR.assign ((size_t) kRingRead, 0.0f);
+    monoMix.assign ((size_t) kRingRead, 0.0f);
+    specSmooth.fill (-120.0f);
+    specPeak.fill (-120.0f);
+
     setOpaque (true);
     if (offline)
         return;  // 書き出し用: タイマーも、ライブのMIDIの引き継ぎも使わない
@@ -100,7 +175,11 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
     }
     updateChord (now + 1.0);
 
+    audioSrc = &proc.audio;
+
     demo = juce::SystemStats::getEnvironmentVariable ("MSL_DEMO", {}) == "1";
+    if (demo)
+        proc.demoAudio.store (true);  // 音の入力のかわりに合成音を流して、下の帯も確認できるようにする
     if (demo && juce::SystemStats::getEnvironmentVariable ("MSL_DEMO_THEME", {}) == "dark")
         if (auto* themeParam = proc.apvts.getParameter ("theme"))
             themeParam->setValueNotifyingHost (1.0f);
@@ -138,6 +217,12 @@ MidiStackView::Transport MidiStackView::transport() const
     return t;
 }
 
+void MidiStackView::setOfflineAudio (msl::AudioAnalysis* analysis, double sampleRate)
+{
+    audioSrc = analysis;
+    offAudioRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+}
+
 void MidiStackView::offlineBegin (const msl::Recording& rec)
 {
     offRec = &rec;
@@ -163,6 +248,10 @@ void MidiStackView::offlineBegin (const msl::Recording& rec)
     changedAt = 0.0;
     cur = {};
 
+    specSmooth.fill (-120.0f);
+    specPeak.fill (-120.0f);
+    gonioGain = 1.0f;
+
     applyTheme (choiceOf (pTheme) == 1);
     rebuildKeys();
 }
@@ -181,6 +270,9 @@ void MidiStackView::offlineFrame (double t, double dt)
         apply ({ e.note, e.vel, e.kind }, e.sec);
     }
     stepModel (t, dt);
+
+    if (audioSrc != nullptr)
+        updateAudio (dt);  // 書き出しでは、呼び出し側が時刻 t までの音を audioSrc に入れてある
 }
 
 void MidiStackView::stepModel (double now, double dt)
@@ -197,7 +289,12 @@ void MidiStackView::stepModel (double now, double dt)
                   labels.end());
 }
 
-MidiStackView::~MidiStackView() { stopTimer(); }
+MidiStackView::~MidiStackView()
+{
+    stopTimer();
+    if (demo)
+        proc.demoAudio.store (false);
+}
 
 void MidiStackView::applyTheme (bool wantDark)
 {
@@ -252,16 +349,65 @@ void MidiStackView::applyTheme (bool wantDark)
         for (int i = 0; i < 7; ++i)
             t.rank[i] = juce::Colour (kRankLight[i]);
     }
+
+    // 配色A/B/C: 黒鍵はどれも無彩色の #1F1F22。C(ネオン)のダークは背景を #141416 系にする
+    // ライト = くすみパステル(A)、ダーク = ネオン(C)で統一。黒鍵は無彩色の #1F1F22、ダークの背景は #141416 系
+    {
+        t.blackKey = juce::Colour (0xff1f1f22);
+        if (dark)
+        {
+            t.bgTop      = juce::Colour (0xff141416);
+            t.bgBottom   = juce::Colour (0xff18181b);
+            t.panel      = juce::Colour (0xff1b1b1f);
+            t.rollTop    = juce::Colour (0xff141416);
+            t.rollBottom = juce::Colour (0xff18181b);
+            t.keyLine    = juce::Colour (0xff0b0b0d);
+        }
+    }
 }
 
 void MidiStackView::resized()
 {
     auto b = getLocalBounds().toFloat().reduced (12.0f, 8.0f);
     const float gap = 10.0f;
-    const float totalH = b.getHeight();
+    const float audioH = 136.0f;  // 音を測る帯(F〜I)の1段ぶん
+    const bool showAudio = audioSrc != nullptr;
+    const bool narrow = getWidth() < 900;  // 縦動画など、横が狭いときは2段にする
+    const float audioBlockH = ! showAudio ? 0.0f : (narrow ? audioH * 2.0f + gap : audioH);
+    const float totalH = b.getHeight() - (showAudio ? audioBlockH + gap : 0.0f);
 
     titleRect = b.removeFromTop (52.0f);
     b.removeFromTop (6.0f);
+
+    if (showAudio)
+    {
+        auto audio = b.removeFromBottom (audioBlockH);
+        b.removeFromBottom (gap);
+
+        if (narrow)
+        {
+            auto upper = audio.removeFromTop (audioH);
+            audio.removeFromTop (gap);
+            const float half = std::floor ((upper.getWidth() - gap) * 0.5f);
+            panelF = upper.removeFromLeft (half);
+            upper.removeFromLeft (gap);
+            panelG = upper;
+            panelH = audio.removeFromLeft (half);
+            audio.removeFromLeft (gap);
+            panelI = audio;
+        }
+        else
+        {
+            const float w = audio.getWidth() - gap * 3.0f;
+            panelF = audio.removeFromLeft (std::floor (w * 0.2f));
+            audio.removeFromLeft (gap);
+            panelG = audio.removeFromLeft (std::floor (w * 0.24f));
+            audio.removeFromLeft (gap);
+            panelH = audio.removeFromLeft (std::floor (w * 0.26f));
+            audio.removeFromLeft (gap);
+            panelI = audio;
+        }
+    }
 
     // タイトルの右に 録音 / 連動 / MIDI / MP4 のチップ
     {
@@ -389,8 +535,39 @@ juce::String MidiStackView::keyText() const
     return noteName (key.tonicPc) + (key.minor ? " min" : " maj");
 }
 
-juce::Colour MidiStackView::colourFor (int note, int rank, int vel) const
+// コードの中の役割: 0 = ルート, 1 = 3度, 2 = 5度, 3 = 7度(6も), 4 = それ以外(テンション)
+int MidiStackView::roleOf (const msl::ChordResult& ch, int note) const
 {
+    const auto& d = ch.degree[(size_t) (note % 12)];
+    if (d.empty() || d == "R")
+        return 0;
+    if (d == "3" || d == u8 ("♭3"))
+        return 1;
+    if (d == "5" || d == u8 ("♭5") || d == u8 ("♯5"))
+        return 2;
+    if (d == "7" || d == u8 ("♭7") || d == "6")
+        return 3;
+    return 4;
+}
+
+juce::Colour MidiStackView::paletteColour (int role) const
+{
+    role = juce::jlimit (0, 4, role);
+    if (! dark)  // くすみパステル(テンションの紫は追加)
+    {
+        static const juce::uint32 c[5] = { 0xffe06d53, 0xff4e9f8b, 0xff5b85aa, 0xffd4a359, 0xffa07bb5 };
+        return juce::Colour (c[role]);
+    }
+    // ネオン(テンションの緑は追加)
+    static const juce::uint32 c[5] = { 0xfff43f5e, 0xff38bdf8, 0xff818cf8, 0xfffbbf24, 0xff34d399 };
+    return juce::Colour (c[role]);
+}
+
+juce::Colour MidiStackView::colourFor (int note, int rank, int vel, int role) const
+{
+    if (paletteOn())
+        return paletteColour (role);
+
     switch (juce::jlimit (0, 3, choiceOf (pColor)))
     {
         case 0:  return theme.rank[(size_t) rank % 7];
@@ -445,7 +622,7 @@ void MidiStackView::apply (const MidiStackLensProcessor::MidiEvt& e, double now)
 
         held[(size_t) n] = e.vel;
         heldSince[(size_t) n] = now;
-        bars.push_back ({ n, (int) e.vel, rank, now, -1.0 });
+        bars.push_back ({ n, (int) e.vel, rank, now, -1.0, 0 });
         pcWeight[(size_t) (n % 12)] += 1.0;
     }
     else if (e.kind == 0)
@@ -476,6 +653,9 @@ void MidiStackView::updateChord (double now)
         changedAt = now;
         committed = false;
         cur = msl::detectChord (notes);
+        for (auto& b : bars)
+            if (b.end < 0.0)
+                b.role = roleOf (cur, b.note);
 
         snapLive = ! notes.empty();
         if (snapLive)
@@ -665,6 +845,10 @@ void MidiStackView::mouseDown (const juce::MouseEvent& e)
         copyProgression();
     else if (clearChip.contains (e.position))
         clearHistory();
+    else if (panelF.contains (e.position))
+        audioSrc->loudness.resetMax();
+    else if (panelH.contains (e.position))
+        scopeGain = (scopeGain + 1) % 4;
 }
 
 void MidiStackView::timerCallback()
@@ -674,13 +858,25 @@ void MidiStackView::timerCallback()
     lastTick = now;
 
     if (demo)
+    {
         runDemo (now);
+
+        // 画面確認用: 音の入力がない環境(ヘッドレスなど)でも下の帯が動くよう、合成音をここで測らせる
+        const int n = juce::roundToInt (proc.currentSampleRate() * dt);
+        if (n > 0)
+        {
+            demoBuf.setSize (2, n, false, false, true);
+            juce::MidiBuffer none;
+            proc.processBlock (demoBuf, none);
+        }
+    }
 
     MidiStackLensProcessor::MidiEvt e;
     while (proc.popEvent (e))
         apply (e, now);
 
     stepModel (now, dt);
+    updateAudio (dt);
 
     if (juce::jlimit (0, 3, choiceOf (pRange)) != builtRange || keyRect.getWidth() != builtWidth
         || keyRect.getX() != builtX)
@@ -939,8 +1135,20 @@ void MidiStackView::paintRoll (juce::Graphics& g, double now)
 
         auto rect = juce::Rectangle<float> (kx[(size_t) b.note] + inset, yBot - h,
                                             kw[(size_t) b.note] - inset * 2.0f, h);
-        g.setColour (colourFor (b.note, b.rank, b.vel).withAlpha (alpha));
-        g.fillRoundedRectangle (rect, 2.0f);
+        const auto barCol = colourFor (b.note, b.rank, b.vel, b.role);
+        if (paletteOn())
+        {
+            // 半透明の面 + 同じ色の 1.5px の枠(グリッドや鍵盤の境目が透ける)
+            g.setColour (barCol.withAlpha (0.18f * alpha));
+            g.fillRoundedRectangle (rect, 2.0f);
+            g.setColour (barCol.withAlpha (alpha));
+            g.drawRoundedRectangle (rect.reduced (0.75f), 2.0f, 1.5f);
+        }
+        else
+        {
+            g.setColour (barCol.withAlpha (alpha));
+            g.fillRoundedRectangle (rect, 2.0f);
+        }
 
         // スケール外の音は枠で知らせる
         if (scaleOutline && ! msl::inScale (b.note % 12, key.tonicPc, key.minor))
@@ -1008,7 +1216,7 @@ void MidiStackView::paintKeyboard (juce::Graphics& g)
         const bool on = held[(size_t) n] != 0;
         const int pc = n % 12;
 
-        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n]) : theme.whiteKey);
+        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n], roleOf (cur, n)) : theme.whiteKey);
         g.fillRoundedRectangle (k, 2.0f);
 
         if (showScale && ! on && msl::inScale (pc, key.tonicPc, key.minor))
@@ -1046,9 +1254,9 @@ void MidiStackView::paintKeyboard (juce::Graphics& g)
         const bool on = held[(size_t) n] != 0;
         const int pc = n % 12;
 
-        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n]) : theme.blackKey);
+        g.setColour (on ? colourFor (n, rankOf[(size_t) n], held[(size_t) n], roleOf (cur, n)) : theme.blackKey);
         g.fillRoundedRectangle (k, 2.0f);
-        g.setColour (theme.keyLine.withAlpha (0.7f));
+        g.setColour (on && paletteOn() ? juce::Colours::white.withAlpha (0.35f) : theme.keyLine.withAlpha (0.7f));
         g.drawRoundedRectangle (k, 2.0f, 0.8f);
 
         if (showScale && ! on && msl::inScale (pc, key.tonicPc, key.minor))
@@ -1156,7 +1364,7 @@ void MidiStackView::paintChordPanel (juce::Graphics& g)
             const int n = snap.notes[(size_t) i];
             const int pc = n % 12;
             auto pill = juce::Rectangle<float> (x, y, pillW, pillH);
-            const auto col = colourFor (n, i, snap.vels[(size_t) i]);
+            const auto col = colourFor (n, i, snap.vels[(size_t) i], roleOf (snap.chord, n));
             const bool warn = v.lowIntervalWarning && (n == v.warnLow);
 
             g.setColour (col.withAlpha (0.16f * alpha));
@@ -1243,6 +1451,29 @@ void MidiStackView::paintChordPanel (juce::Graphics& g)
 }
 
 // ---- C: HARMONY / CIRCLE OF FIFTHS --------------------------------------------------
+// 再生中は DAW の位置(ppq)に合わせて、止まっているときは時計と BPM で回す。kGuruBeats 拍で 1 周
+void MidiStackView::paintMascot (juce::Graphics& g, juce::Rectangle<float> area)
+{
+    if (area.getWidth() < 12.0f)
+        return;
+
+    const auto t = transport();
+    double beats;
+    if (t.playing && t.ppq >= 0.0)
+        beats = t.ppq;
+    else
+        beats = clockNow() * juce::jlimit (30.0, 300.0, t.bpm) / 60.0;
+
+    const double phase = std::fmod (beats / kGuruBeats, 1.0);
+    const auto& img = guruFrame ((int) ((phase < 0.0 ? phase + 1.0 : phase) * kGuruFrames), dark);
+    if (img.isValid())
+    {
+        g.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
+        g.setOpacity (1.0f);
+        g.drawImage (img, area);
+    }
+}
+
 void MidiStackView::paintHarmonyPanel (juce::Graphics& g)
 {
     juce::String meta;
@@ -1268,6 +1499,12 @@ void MidiStackView::paintHarmonyPanel (juce::Graphics& g)
 
     g.setColour (theme.faint.withMultipliedAlpha (1.5f));
     g.drawEllipse (cx - R, cy - R, R * 2.0f, R * 2.0f, 1.0f);
+
+    // 真ん中にマスコット(常時)。BPM に合わせて回る速さが変わる
+    {
+        const float m = juce::jmax (0.0f, (R - nodeR - 4.0f) * 2.0f * 0.8f);
+        paintMascot (g, { cx - m * 0.5f, cy - m * 0.5f, m, m });
+    }
 
     // 推定キーのダイアトニック7音は五度圏で隣り合う(IV 〜 VII)
     if (key.valid)
@@ -1516,7 +1753,7 @@ void MidiStackView::paintVelocityPanel (juce::Graphics& g)
         const float h = juce::jmax (2.0f, (float) v / 127.0f * slot.getHeight());
         auto bar = slot.reduced (juce::jmax (2.0f, slotW * 0.2f), 0.0f).withTop (slot.getBottom() - h);
 
-        g.setColour (colourFor (n, i, v).withAlpha (alpha));
+        g.setColour (colourFor (n, i, v, roleOf (snap.chord, n)).withAlpha (alpha));
         g.fillRoundedRectangle (bar, 3.0f);
 
         if (slotW >= 20.0f)
@@ -1532,6 +1769,268 @@ void MidiStackView::paintVelocityPanel (juce::Graphics& g)
                         juce::Justification::centred, false);
         }
     }
+}
+
+// ---- 音を測る帯(F〜I) --------------------------------------------------------------
+void MidiStackView::updateAudio (double dt)
+{
+    audioSrc->ring.copyLatest (ringL.data(), ringR.data(), kRingRead);
+
+    for (size_t i = 0; i < (size_t) kRingRead; ++i)
+        monoMix[i] = 0.5f * (ringL[i] + ringR[i]);
+
+    analyzer.analyse (monoMix.data(), audioRate(), specNow.data(), kSpecBins);
+
+    // 立ち上がりは速く、戻りはゆっくり。ピークの線はゆっくり落とす
+    const float up = 1.0f - std::exp ((float) -dt / 0.03f);
+    const float down = 1.0f - std::exp ((float) -dt / 0.14f);
+    for (size_t i = 0; i < (size_t) kSpecBins; ++i)
+    {
+        const float v = specNow[i];
+        specSmooth[i] += (v - specSmooth[i]) * (v > specSmooth[i] ? up : down);
+        specPeak[i] = std::max (specSmooth[i], specPeak[i] - 18.0f * (float) dt);
+    }
+
+    // ゴニオメーター: 小さい音でも形が見えるよう、直近の大きさに合わせて拡大する
+    float peak = 0.0f;
+    for (size_t i = (size_t) (kRingRead - kGonioLen); i < (size_t) kRingRead; ++i)
+        peak = std::max ({ peak, std::abs (ringL[i]), std::abs (ringR[i]) });
+
+    const float target = peak < 0.003f ? 1.0f : juce::jlimit (1.0f, 40.0f, 0.7f / peak);
+    gonioGain += (target - gonioGain) * (target < gonioGain ? 0.5f : 0.05f);
+}
+
+void MidiStackView::paintLoudnessPanel (juce::Graphics& g)
+{
+    auto c = paintPanel (g, panelF, 'F', "LOUDNESS", "LUFS");
+
+    const float mom = audioSrc->loudness.momentary();
+    const float st = audioSrc->loudness.shortTerm();
+
+    auto bar = c.removeFromBottom (8.0f);
+    c.removeFromBottom (6.0f);
+
+    auto left = c.removeFromLeft (std::floor (c.getWidth() * 0.5f));
+    auto column = [&] (juce::Rectangle<float> r, const char* label, float v, float vmax)
+    {
+        const bool silent = msl::lufsIsSilent (v);
+
+        g.setColour (theme.dim);
+        g.setFont (uiFont (10.5f));
+        g.drawText (label, r.removeFromTop (13.0f), juce::Justification::centredLeft, false);
+
+        g.setColour (silent ? theme.dim.withAlpha (0.6f) : (v > -9.0f ? theme.warn : theme.accent));
+        g.setFont (uiFont (26.0f));
+        g.drawText (silent ? juce::String ("--") : juce::String (v, 1), r.removeFromTop (30.0f),
+                    juce::Justification::centredLeft, false);
+
+        g.setColour (theme.dim);
+        g.setFont (uiFont (10.5f));
+        g.drawText (juce::String ("MAX ") + (msl::lufsIsSilent (vmax) ? juce::String ("--") : juce::String (vmax, 1)),
+                    r.removeFromTop (13.0f), juce::Justification::centredLeft, false);
+    };
+    column (left, "MOMENTARY", mom, audioSrc->loudness.momentaryMax());
+    column (c.withTrimmedLeft (4.0f), "SHORT-TERM", st, audioSrc->loudness.shortTermMax());
+
+    // 瞬間のメーター(-60〜0 LUFS)と、短期の目印
+    auto pos = [&] (float lufs) { return bar.getX() + juce::jlimit (0.0f, 1.0f, (lufs + 60.0f) / 60.0f) * bar.getWidth(); };
+    g.setColour (theme.faint);
+    g.fillRoundedRectangle (bar, 3.0f);
+    if (! msl::lufsIsSilent (mom))
+    {
+        g.setColour (mom > -9.0f ? theme.warn : theme.accent);
+        g.fillRoundedRectangle (bar.withRight (std::max (bar.getX() + 3.0f, pos (mom))), 3.0f);
+    }
+    if (! msl::lufsIsSilent (st))
+    {
+        g.setColour (theme.ink);
+        g.fillRect (pos (st) - 1.0f, bar.getY() - 2.0f, 2.0f, bar.getHeight() + 4.0f);
+    }
+}
+
+void MidiStackView::paintStereoPanel (juce::Graphics& g)
+{
+    auto c = paintPanel (g, panelG, 'G', "STEREO", u8 ("L / R  ·  M / S"));
+
+    const float corr = audioSrc->stereo.correlation();
+    const float bal = audioSrc->stereo.balance();
+
+    // ゴニオメーター(左): 縦 = 左右の合計(モノ成分)、横 = 左右の差(広がり)
+    const float side = std::min (c.getHeight(), c.getWidth() * 0.5f);
+    auto box = juce::Rectangle<float> (c.getX(), c.getY(), side, side);
+    const auto centre = box.getCentre();
+    const float radius = side * 0.5f - 1.0f;
+
+    g.setColour (theme.faint);
+    g.drawEllipse (centre.x - radius, centre.y - radius, radius * 2.0f, radius * 2.0f, 1.0f);
+    g.drawLine (centre.x, centre.y - radius, centre.x, centre.y + radius, 1.0f);
+    g.drawLine (centre.x - radius, centre.y, centre.x + radius, centre.y, 1.0f);
+    g.drawLine (centre.x - radius * 0.7071f, centre.y - radius * 0.7071f, centre.x + radius * 0.7071f,
+                centre.y + radius * 0.7071f, 1.0f);
+    g.drawLine (centre.x - radius * 0.7071f, centre.y + radius * 0.7071f, centre.x + radius * 0.7071f,
+                centre.y - radius * 0.7071f, 1.0f);
+
+    g.setColour (theme.dim);
+    g.setFont (uiFont (9.0f));
+    g.drawText ("L", juce::Rectangle<float> (box.getX(), box.getY(), 10.0f, 10.0f), juce::Justification::centred, false);
+    g.drawText ("R", juce::Rectangle<float> (box.getRight() - 10.0f, box.getY(), 10.0f, 10.0f),
+                juce::Justification::centred, false);
+
+    {
+        juce::Graphics::ScopedSaveState saved (g);
+        g.reduceClipRegion (box.toNearestInt());
+        g.setColour (theme.accent.withAlpha (0.55f));
+
+        const float k = gonioGain * radius * 0.7071f;
+        for (size_t i = (size_t) (kRingRead - kGonioLen); i < (size_t) kRingRead; ++i)
+        {
+            const float l = ringL[i], r = ringR[i];
+            g.fillRect (centre.x + (r - l) * k - 0.75f, centre.y - (l + r) * k - 0.75f, 1.5f, 1.5f);
+        }
+    }
+
+    // 右: 相関とパンのバー
+    auto right = c.withTrimmedLeft (side + 16.0f);
+    const float rowH = std::floor (right.getHeight() * 0.5f);
+
+    auto barRow = [&] (juce::Rectangle<float> r, const char* label, const juce::String& value, float v, juce::Colour fill)
+    {
+        auto head = r.removeFromTop (14.0f);
+        g.setColour (theme.dim);
+        g.setFont (uiFont (10.5f));
+        g.drawText (label, head, juce::Justification::centredLeft, false);
+        g.setColour (theme.ink);
+        g.drawText (value, head, juce::Justification::centredRight, false);
+
+        auto track = r.removeFromTop (8.0f).translated (0.0f, 4.0f);
+        g.setColour (theme.faint);
+        g.fillRoundedRectangle (track, 3.0f);
+
+        const float cx = track.getCentreX();
+        const float x = cx + juce::jlimit (-1.0f, 1.0f, v) * track.getWidth() * 0.5f;
+        g.setColour (fill);
+        g.fillRect (std::min (cx, x), track.getY(), std::max (2.0f, std::abs (x - cx)), track.getHeight());
+        g.setColour (theme.ink);
+        g.fillRect (cx - 0.5f, track.getY() - 2.0f, 1.0f, track.getHeight() + 4.0f);
+    };
+
+    juce::String corrText = (corr >= 0.0f ? "+" : "") + juce::String (corr, 2);
+    barRow (right.removeFromTop (rowH), "CORR", corrText, corr, corr < 0.0f ? theme.warn : theme.accent);
+
+    const int pct = juce::roundToInt (std::abs (bal) * 100.0f);
+    const juce::String panText = pct == 0 ? juce::String ("C") : (bal < 0.0f ? "L " : "R ") + juce::String (pct);
+    barRow (right, "PAN", panText, bal, theme.accent);
+}
+
+void MidiStackView::paintScopePanel (juce::Graphics& g)
+{
+    static const int gains[] = { 1, 2, 4, 8 };
+    const int gain = gains[juce::jlimit (0, 3, scopeGain)];
+
+    auto c = paintPanel (g, panelH, 'H', "SCOPE", u8 ("× ") + juce::String (gain) + u8 ("  ·  クリックで変更"));
+
+    const float midY = c.getCentreY();
+    const float halfH = c.getHeight() * 0.5f;
+
+    g.setColour (theme.faint);
+    g.fillRect (c.getX(), midY, c.getWidth(), 1.0f);
+    g.setColour (theme.faint.withMultipliedAlpha (0.6f));
+    g.fillRect (c.getX(), midY - halfH * 0.5f, c.getWidth(), 1.0f);
+    g.fillRect (c.getX(), midY + halfH * 0.5f, c.getWidth(), 1.0f);
+
+    // 波形が止まって見えるように、立ち上がり(0を下から上へ横切る点)から描く
+    int start = 0;
+    for (int i = 1; i < kRingRead - kScopeLen - 1; ++i)
+    {
+        if (monoMix[(size_t) i - 1] < 0.0f && monoMix[(size_t) i] >= 0.0f)
+        {
+            start = i;
+            break;
+        }
+    }
+
+    const int w = std::max (1, (int) c.getWidth());
+    auto draw = [&] (const std::vector<float>& s, juce::Colour colour)
+    {
+        g.setColour (colour);
+        for (int x = 0; x < w; ++x)
+        {
+            const int a = start + x * kScopeLen / w;
+            const int b = std::max (a + 1, start + (x + 1) * kScopeLen / w);
+            float lo = 1e9f, hi = -1e9f;
+            for (int i = a; i < b; ++i)
+            {
+                lo = std::min (lo, s[(size_t) i]);
+                hi = std::max (hi, s[(size_t) i]);
+            }
+
+            const float yTop = juce::jlimit (c.getY(), c.getBottom(), midY - hi * (float) gain * halfH);
+            const float yBot = juce::jlimit (c.getY(), c.getBottom(), midY - lo * (float) gain * halfH);
+            g.fillRect (c.getX() + (float) x, yTop, 1.0f, std::max (1.0f, yBot - yTop));
+        }
+    };
+    draw (ringR, theme.warn.withAlpha (0.55f));
+    draw (ringL, theme.accent.withAlpha (0.85f));
+}
+
+void MidiStackView::paintSpectrumPanel (juce::Graphics& g)
+{
+    auto c = paintPanel (g, panelI, 'I', "SPECTRUM", "20 Hz - 20 kHz");
+    auto freqRow = c.removeFromBottom (12.0f);
+
+    auto yOfDb = [&] (float db) { return c.getBottom() - juce::jlimit (0.0f, 1.0f, (db + 96.0f) / 96.0f) * c.getHeight(); };
+    auto xOfHz = [&] (float hz) { return c.getX() + std::log (hz / 20.0f) / std::log (1000.0f) * c.getWidth(); };
+
+    g.setColour (theme.faint);
+    for (float db : { -24.0f, -48.0f, -72.0f })
+        g.fillRect (c.getX(), yOfDb (db), c.getWidth(), 1.0f);
+
+    g.setFont (uiFont (9.0f));
+    const std::pair<float, const char*> marks[] = { { 100.0f, "100" }, { 1000.0f, "1k" }, { 10000.0f, "10k" } };
+    for (const auto& m : marks)
+    {
+        const float x = xOfHz (m.first);
+        g.setColour (theme.faint);
+        g.fillRect (x, c.getY(), 1.0f, c.getHeight());
+        g.setColour (theme.dim);
+        g.drawText (m.second, juce::Rectangle<float> (x - 14.0f, freqRow.getY(), 28.0f, freqRow.getHeight()),
+                    juce::Justification::centred, false);
+    }
+
+    juce::Graphics::ScopedSaveState saved (g);
+    g.reduceClipRegion (c.expanded (0.0f, 1.0f).toNearestInt());
+
+    juce::Path line, peaks;
+    for (int i = 0; i < kSpecBins; ++i)
+    {
+        const float x = c.getX() + ((float) i + 0.5f) / (float) kSpecBins * c.getWidth();
+        const float y = yOfDb (specSmooth[(size_t) i]);
+        const float yp = yOfDb (specPeak[(size_t) i]);
+        if (i == 0)
+        {
+            line.startNewSubPath (x, y);
+            peaks.startNewSubPath (x, yp);
+        }
+        else
+        {
+            line.lineTo (x, y);
+            peaks.lineTo (x, yp);
+        }
+    }
+
+    juce::Path fill (line);
+    fill.lineTo (c.getRight(), c.getBottom());
+    fill.lineTo (c.getX(), c.getBottom());
+    fill.closeSubPath();
+
+    g.setGradientFill (juce::ColourGradient (theme.accent.withAlpha (0.5f), 0.0f, c.getY(),
+                                             theme.accent.withAlpha (0.04f), 0.0f, c.getBottom(), false));
+    g.fillPath (fill);
+
+    g.setColour (theme.dim.withAlpha (0.75f));
+    g.strokePath (peaks, juce::PathStrokeType (1.0f));
+    g.setColour (theme.accent);
+    g.strokePath (line, juce::PathStrokeType (1.4f));
 }
 
 // ---- 全体 ----------------------------------------------------------------------------
@@ -1554,6 +2053,14 @@ void MidiStackView::paint (juce::Graphics& g)
     paintHarmonyPanel (g);
     paintProgressionPanel (g, now);
     paintVelocityPanel (g);
+
+    if (audioSrc != nullptr)
+    {
+        paintLoudnessPanel (g);
+        paintStereoPanel (g);
+        paintScopePanel (g);
+        paintSpectrumPanel (g);
+    }
 }
 
 // =====================================================================================
@@ -1608,8 +2115,8 @@ MidiStackLensEditor::MidiStackLensEditor (MidiStackLensProcessor& p)
     applyTheme (view.isDark());
 
     setResizable (true, true);
-    setResizeLimits (960, 620, 2600, 1600);
-    setSize (1040, 780);
+    setResizeLimits (960, 750, 2600, 1700);
+    setSize (1040, 920);
 }
 
 MidiStackLensEditor::~MidiStackLensEditor()
@@ -1621,6 +2128,7 @@ MidiStackLensEditor::~MidiStackLensEditor()
     if (progressWindow != nullptr)
         progressWindow->exitModalState (0);
     progressWindow.reset();
+    guru.reset();
     exporter.reset();
     chooser.reset();
     setLookAndFeel (nullptr);
@@ -1729,7 +2237,8 @@ void MidiStackLensEditor::exportVideo()
 
             auto* w = new juce::AlertWindow (u8 ("動画(MP4)に書き出す"),
                                              u8 ("録音した演奏を、一定のコマ数で動画にします。\n"
-                                                 "音は、DAWで書き出したWAVを選ぶと合わせます。"),
+                                                 "音は、DAWで書き出したWAVを選ぶと合わせます。\n"
+                                                 "WAVを選ぶと、下の音の表示(ラウドネス・波形など)も動画に入ります。"),
                                              juce::MessageBoxIconType::NoIcon, safe.getComponent());
             w->addComboBox ("fmt", { u8 ("横  1920x1080 (16:9)"), u8 ("縦  1080x1920 (9:16)  SNS向け"),
                                      u8 ("正方形  1080x1080"), u8 ("横  1280x720") },
@@ -1839,6 +2348,7 @@ void MidiStackLensEditor::runExport (std::shared_ptr<VideoRequest> req)
                                              if (safe->progressWindow != nullptr)
                                                  safe->progressWindow->exitModalState (-1);
                                              safe->progressWindow.reset();
+                                             safe->guru.reset();
                                              safe->exporter.reset();
                                              safe->showResult (ok, message);
                                          });
@@ -1847,6 +2357,8 @@ void MidiStackLensEditor::runExport (std::shared_ptr<VideoRequest> req)
     progressWindow = std::make_unique<juce::AlertWindow> (u8 ("書き出し中…"),
                                                           u8 ("画面を1コマずつ描いて、mp4 にしています。"),
                                                           juce::MessageBoxIconType::NoIcon, this);
+    guru = std::make_unique<GuruComponent> (view.isDark());
+    progressWindow->addCustomComponent (guru.get());
     progressWindow->addProgressBarComponent (exporter->progress);
     progressWindow->addButton (u8 ("キャンセル"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
     progressWindow->enterModalState (true,

@@ -155,13 +155,20 @@ bool VideoExporter::start (juce::String& error)
     {
         juce::AudioFormatManager fm;
         fm.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (opt.wav));
-        if (reader == nullptr || reader->sampleRate <= 0.0)
+        wavReader.reset (fm.createReaderFor (opt.wav));
+        if (wavReader == nullptr || wavReader->sampleRate <= 0.0)
         {
+            wavReader.reset();
             error = juce::String::fromUTF8 ("WAV を読めませんでした");
             return false;
         }
-        wavSeconds = (double) reader->lengthInSamples / reader->sampleRate;
+        wavSeconds = (double) wavReader->lengthInSamples / wavReader->sampleRate;
+
+        audio = std::make_unique<msl::AudioAnalysis>();
+        audio->loudness.prepare (wavReader->sampleRate);
+        audio->stereo.prepare (wavReader->sampleRate);
+        chunk.setSize (2, 8192);
+        audioFed = 0;
     }
 
     duration = msl::exportDuration (opt.rec, wavSeconds, opt.wavOffset);
@@ -177,6 +184,8 @@ bool VideoExporter::start (juce::String& error)
 
     logicalSizeFor (opt.width, opt.height, logicalW, logicalH);
     view = std::make_unique<MidiStackView> (proc, true);
+    if (audio != nullptr)
+        view->setOfflineAudio (audio.get(), wavReader->sampleRate);  // setSize より前(レイアウトに関わる)
     view->setSize (logicalW, logicalH);
     view->offlineBegin (opt.rec);
 
@@ -186,9 +195,35 @@ bool VideoExporter::start (juce::String& error)
     return true;
 }
 
+// WAV の wavSeconds 秒のところまでを、ラウドネス・左右・波形用に読み進める(前へは戻らない)
+void VideoExporter::feedAudioUntil (double wavSeconds)
+{
+    if (wavReader == nullptr || audio == nullptr)
+        return;
+
+    const juce::int64 target = std::min<juce::int64> (wavReader->lengthInSamples,
+                                                      (juce::int64) std::floor (wavSeconds * wavReader->sampleRate));
+    while (audioFed < target)
+    {
+        const int n = (int) std::min<juce::int64> (chunk.getNumSamples(), target - audioFed);
+        chunk.clear();
+        wavReader->read (&chunk, 0, n, audioFed, true, true);
+        if (wavReader->numChannels < 2)
+            chunk.copyFrom (1, 0, chunk, 0, 0, n);  // モノラルは左右同じ音として扱う
+
+        audio->ring.write (chunk.getReadPointer (0), chunk.getReadPointer (1), n);
+        audio->loudness.process (chunk.getReadPointer (0), chunk.getReadPointer (1), n);
+        audio->stereo.process (chunk.getReadPointer (0), chunk.getReadPointer (1), n);
+        audioFed += n;
+    }
+}
+
 void VideoExporter::renderFrame (int index)
 {
     const double t = (double) index / (double) opt.fps;
+
+    // 動画の時刻 t の音は、WAV の t + 頭出し秒(WAV の頭が録音の頭より前なら正)のところ
+    feedAudioUntil (t + opt.wavOffset);
     view->offlineFrame (t, 1.0 / (double) opt.fps);
 
     juce::Image img (juce::Image::RGB, opt.width, opt.height, false);

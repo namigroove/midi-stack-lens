@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 
+#include "AudioMeter.h"
 #include "Recording.h"
 
 class MidiStackLensProcessor : public juce::AudioProcessor
@@ -21,7 +22,7 @@ public:
     MidiStackLensProcessor();
     ~MidiStackLensProcessor() override = default;
 
-    void prepareToPlay (double sr, int) override { if (sr > 0.0) sampleRate.store (sr); }
+    void prepareToPlay (double sr, int) override;
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
@@ -45,6 +46,14 @@ public:
     void setStateInformation (const void*, int) override;
 
     bool popEvent (MidiEvt& out);
+
+    // ---- 音の解析(入ってきた音をそのまま素通しして、横で測る) ----
+    // オーディオスレッドが書き、画面が読む。音の入力がつながっていないときは無音として扱う
+    msl::AudioAnalysis audio;
+    double currentSampleRate() const { return sampleRate.load(); }
+
+    // 画面確認用(MSL_DEMO=1)。true のあいだ、音の入力のかわりに合成した音を流して測る
+    std::atomic<bool> demoAudio { false };
 
     // ---- 録音(MIDIを時刻つきで記録。.mid や動画の書き出しに使う) ----
     enum RecState { RecIdle = 0, RecArmed = 1, RecRunning = 2 };
@@ -80,8 +89,13 @@ private:
     juce::AbstractFifo fifo { kFifoSize };
     std::array<MidiEvt, kFifoSize> fifoBuf;
 
+    void fillDemoAudio (juce::AudioBuffer<float>&);
+
     std::atomic<double> sampleRate { 44100.0 };
     std::atomic<float>* pRecFollow = nullptr;
+
+    juce::int64 demoSamples = 0;
+    juce::uint32 demoNoise = 0x2468ace1u;
 
     juce::SpinLock recLock;  // オーディオスレッドは tryLock のみ(待たない)
     msl::Recording rec;
