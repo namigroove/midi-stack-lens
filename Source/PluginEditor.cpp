@@ -128,7 +128,6 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
     pTheme        = s.getRawParameterValue ("theme");
     pScaleHint    = s.getRawParameterValue ("scaleHint");
     pRecFollow    = s.getRawParameterValue ("recFollow");
-    pPalette      = s.getRawParameterValue ("palette");
 
     applyTheme (choiceOf (pTheme) == 1);
 
@@ -162,10 +161,6 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
     if (demo && juce::SystemStats::getEnvironmentVariable ("MSL_DEMO_THEME", {}) == "dark")
         if (auto* themeParam = proc.apvts.getParameter ("theme"))
             themeParam->setValueNotifyingHost (1.0f);
-    if (demo)  // 画面確認用: MSL_DEMO_PALETTE=0..3
-        if (const auto pal = juce::SystemStats::getEnvironmentVariable ("MSL_DEMO_PALETTE", {}); pal.isNotEmpty())
-            if (auto* palParam = proc.apvts.getParameter ("palette"))
-                palParam->setValueNotifyingHost (palParam->convertTo0to1 ((float) pal.getIntValue()));
     demoStart = now + 0.5;
 
     startTimerHz (60);
@@ -334,11 +329,10 @@ void MidiStackView::applyTheme (bool wantDark)
     }
 
     // 配色A/B/C: 黒鍵はどれも無彩色の #1F1F22。C(ネオン)のダークは背景を #141416 系にする
-    appliedPalette = choiceOf (pPalette);
-    if (appliedPalette != 0)
+    // ライト = くすみパステル(A)、ダーク = ネオン(C)で統一。黒鍵は無彩色の #1F1F22、ダークの背景は #141416 系
     {
         t.blackKey = juce::Colour (0xff1f1f22);
-        if (appliedPalette == 3 && dark)
+        if (dark)
         {
             t.bgTop      = juce::Colour (0xff141416);
             t.bgBottom   = juce::Colour (0xff18181b);
@@ -537,26 +531,14 @@ int MidiStackView::roleOf (const msl::ChordResult& ch, int note) const
 juce::Colour MidiStackView::paletteColour (int role) const
 {
     role = juce::jlimit (0, 4, role);
-    switch (choiceOf (pPalette))
+    if (! dark)  // くすみパステル(テンションの紫は追加)
     {
-        case 1:  // A くすみパステル(テンションの紫は追加)
-        {
-            static const juce::uint32 c[5] = { 0xffe06d53, 0xff4e9f8b, 0xff5b85aa, 0xffd4a359, 0xffa07bb5 };
-            return juce::Colour (c[role]);
-        }
-        case 2:  // B インダストリアル(7度はダークのとき明るくする。テンションの水色は追加)
-        {
-            static const juce::uint32 c[5] = { 0xffff4f00, 0xff0070f3, 0xff71717a, 0xff18181b, 0xff7db2ff };
-            if (role == 3 && dark)
-                return juce::Colour (0xffe4e4e7);
-            return juce::Colour (c[role]);
-        }
-        default:  // C ネオン(テンションの緑は追加)
-        {
-            static const juce::uint32 c[5] = { 0xfff43f5e, 0xff38bdf8, 0xff818cf8, 0xfffbbf24, 0xff34d399 };
-            return juce::Colour (c[role]);
-        }
+        static const juce::uint32 c[5] = { 0xffe06d53, 0xff4e9f8b, 0xff5b85aa, 0xffd4a359, 0xffa07bb5 };
+        return juce::Colour (c[role]);
     }
+    // ネオン(テンションの緑は追加)
+    static const juce::uint32 c[5] = { 0xfff43f5e, 0xff38bdf8, 0xff818cf8, 0xfffbbf24, 0xff34d399 };
+    return juce::Colour (c[role]);
 }
 
 juce::Colour MidiStackView::colourFor (int note, int rank, int vel, int role) const
@@ -879,7 +861,7 @@ void MidiStackView::timerCallback()
         rebuildKeys();
 
     const bool wantDark = choiceOf (pTheme) == 1;
-    if (wantDark != dark || choiceOf (pPalette) != appliedPalette)
+    if (wantDark != dark)
     {
         applyTheme (wantDark);
         if (onThemeChanged)
@@ -1498,7 +1480,7 @@ void MidiStackView::paintHarmonyPanel (juce::Graphics& g)
 
     // 真ん中にマスコット(常時)。BPM に合わせて回る速さが変わる
     {
-        const float m = juce::jmax (0.0f, (R - nodeR - 4.0f) * 2.0f * 1.25f);
+        const float m = juce::jmax (0.0f, (R - nodeR - 4.0f) * 2.0f);
         paintMascot (g, { cx - m * 0.5f, cy - m * 0.5f, m, m });
     }
 
@@ -2092,7 +2074,6 @@ MidiStackLensEditor::MidiStackLensEditor (MidiStackLensProcessor& p)
     addCombo (cbRange, "range");
     addCombo (cbWindow, "window");
     addCombo (cbColor, "colorMode");
-    addCombo (cbPalette, "palette");
     addCombo (cbTheme, "theme");
 
     tbDegrees.setButtonText (juce::String::fromUTF8 ("度数"));
@@ -2420,7 +2401,7 @@ void MidiStackLensEditor::resized()
 
     struct Item { juce::Component* c; float weight; };
     const Item items[] = { { &cbNotation, 86 }, { &cbAccidental, 82 }, { &cbKey, 72 },   { &cbKeyLabels, 100 },
-                           { &cbRange, 76 },    { &cbWindow, 84 },     { &cbColor, 96 },   { &cbPalette, 112 }, { &cbTheme, 104 },
+                           { &cbRange, 76 },    { &cbWindow, 84 },     { &cbColor, 96 }, { &cbTheme, 104 },
                            { &tbDegrees, 56 },  { &tbHistory, 92 },    { &tbScale, 80 } };
 
     const int gap = 4;

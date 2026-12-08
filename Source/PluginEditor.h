@@ -131,7 +131,7 @@ private:
     juce::String keyText() const;
     juce::Colour colourFor (int note, int rank, int vel, int role = 0) const;
     int roleOf (const msl::ChordResult&, int note) const;
-    bool paletteOn() const { return choiceOf (pPalette) != 0; }
+    bool paletteOn() const { return choiceOf (pColor) == 0; }  // 色の付け方 = 役割 のとき
     juce::Colour paletteColour (int role) const;
     void paintMascot (juce::Graphics&, juce::Rectangle<float> area);
     juce::Colour functionColour (const juce::String& fn) const;
@@ -176,8 +176,6 @@ private:
     std::atomic<float>* pTheme;
     std::atomic<float>* pScaleHint;
     std::atomic<float>* pRecFollow;
-    std::atomic<float>* pPalette;
-    int appliedPalette = 0;
 
     Theme theme;
     bool dark = false;
@@ -276,7 +274,7 @@ private:
     };
     AppLookAndFeel lnf;
 
-    juce::ComboBox cbNotation, cbAccidental, cbKey, cbKeyLabels, cbRange, cbWindow, cbColor, cbPalette, cbTheme;
+    juce::ComboBox cbNotation, cbAccidental, cbKey, cbKeyLabels, cbRange, cbWindow, cbColor, cbTheme;
     juce::ToggleButton tbDegrees, tbHistory, tbScale;
     std::vector<std::unique_ptr<ComboAttach>> comboAttachments;
     std::unique_ptr<ButtonAttach> degreesAttachment, historyAttachment, scaleAttachment;
