@@ -29,7 +29,7 @@ jobs:
 
       - name: Build and run tests
         run: |
-          cmake --build build --config Release --target chord_test analysis_test recording_test
+          cmake --build build --config Release --target chord_test analysis_test recording_test audio_meter_test
           ctest --test-dir build -C Release --output-on-failure
 
       - name: Upload VST3

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MidiStackLens VERSION 0.3.1 LANGUAGES C CXX)
+project(MidiStackLens VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,6 +44,7 @@ set_target_properties(MslFonts PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 target_sources(MidiStackLens PRIVATE
     Source/ChordDetector.cpp
     Source/Analysis.cpp
+    Source/AudioMeter.cpp
     Source/Recording.cpp
     Source/VideoExport.cpp
     Source/PluginProcessor.cpp
@@ -85,6 +86,11 @@ target_include_directories(recording_test PRIVATE Source)
 target_compile_options(recording_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 add_test(NAME recording_test COMMAND recording_test)
 
+add_executable(audio_meter_test tests/audio_meter_test.cpp Source/AudioMeter.cpp)
+target_include_directories(audio_meter_test PRIVATE Source)
+target_compile_options(audio_meter_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+add_test(NAME audio_meter_test COMMAND audio_meter_test)
+
 # 動画書き出しの動作確認用(画面なしで、デモの演奏を mp4 にする)。普段のビルドには入れない:
 #   cmake -DMSL_BUILD_EXPORT_DEMO=ON ...  →  MslExportDemo <out.mp4> [land|portrait|square] [fps] [wav]
 option(MSL_BUILD_EXPORT_DEMO "Build the headless video export demo" OFF)
@@ -94,6 +100,7 @@ if(MSL_BUILD_EXPORT_DEMO)
         tests/export_demo.cpp
         Source/ChordDetector.cpp
         Source/Analysis.cpp
+        Source/AudioMeter.cpp
         Source/Recording.cpp
         Source/VideoExport.cpp
         Source/PluginProcessor.cpp
@@ -114,6 +121,7 @@ if(MSL_BUILD_EXPORT_DEMO)
         tests/processor_rec_test.cpp
         Source/ChordDetector.cpp
         Source/Analysis.cpp
+        Source/AudioMeter.cpp
         Source/Recording.cpp
         Source/VideoExport.cpp
         Source/PluginProcessor.cpp

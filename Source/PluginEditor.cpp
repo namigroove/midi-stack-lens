@@ -100,7 +100,15 @@ MidiStackView::MidiStackView (MidiStackLensProcessor& p, bool isOffline) : proc 
     }
     updateChord (now + 1.0);
 
+    ringL.assign ((size_t) kRingRead, 0.0f);
+    ringR.assign ((size_t) kRingRead, 0.0f);
+    monoMix.assign ((size_t) kRingRead, 0.0f);
+    specSmooth.fill (-120.0f);
+    specPeak.fill (-120.0f);
+
     demo = juce::SystemStats::getEnvironmentVariable ("MSL_DEMO", {}) == "1";
+    if (demo)
+        proc.demoAudio.store (true);  // 音の入力のかわりに合成音を流して、下の帯も確認できるようにする
     if (demo && juce::SystemStats::getEnvironmentVariable ("MSL_DEMO_THEME", {}) == "dark")
         if (auto* themeParam = proc.apvts.getParameter ("theme"))
             themeParam->setValueNotifyingHost (1.0f);
@@ -197,7 +205,12 @@ void MidiStackView::stepModel (double now, double dt)
                   labels.end());
 }
 
-MidiStackView::~MidiStackView() { stopTimer(); }
+MidiStackView::~MidiStackView()
+{
+    stopTimer();
+    if (demo)
+        proc.demoAudio.store (false);
+}
 
 void MidiStackView::applyTheme (bool wantDark)
 {
@@ -258,10 +271,26 @@ void MidiStackView::resized()
 {
     auto b = getLocalBounds().toFloat().reduced (12.0f, 8.0f);
     const float gap = 10.0f;
-    const float totalH = b.getHeight();
+    const float audioH = 136.0f;  // 音を測る帯(F〜I)。動画の書き出し(offline)には入れない
+    const float totalH = b.getHeight() - (offline ? 0.0f : audioH + gap);
 
     titleRect = b.removeFromTop (52.0f);
     b.removeFromTop (6.0f);
+
+    if (! offline)
+    {
+        auto audio = b.removeFromBottom (audioH);
+        b.removeFromBottom (gap);
+
+        const float w = audio.getWidth() - gap * 3.0f;
+        panelF = audio.removeFromLeft (std::floor (w * 0.2f));
+        audio.removeFromLeft (gap);
+        panelG = audio.removeFromLeft (std::floor (w * 0.24f));
+        audio.removeFromLeft (gap);
+        panelH = audio.removeFromLeft (std::floor (w * 0.26f));
+        audio.removeFromLeft (gap);
+        panelI = audio;
+    }
 
     // タイトルの右に 録音 / 連動 / MIDI / MP4 のチップ
     {
@@ -665,6 +694,10 @@ void MidiStackView::mouseDown (const juce::MouseEvent& e)
         copyProgression();
     else if (clearChip.contains (e.position))
         clearHistory();
+    else if (panelF.contains (e.position))
+        proc.loudness.resetMax();
+    else if (panelH.contains (e.position))
+        scopeGain = (scopeGain + 1) % 4;
 }
 
 void MidiStackView::timerCallback()
@@ -674,13 +707,25 @@ void MidiStackView::timerCallback()
     lastTick = now;
 
     if (demo)
+    {
         runDemo (now);
+
+        // 画面確認用: 音の入力がない環境(ヘッドレスなど)でも下の帯が動くよう、合成音をここで測らせる
+        const int n = juce::roundToInt (proc.currentSampleRate() * dt);
+        if (n > 0)
+        {
+            demoBuf.setSize (2, n, false, false, true);
+            juce::MidiBuffer none;
+            proc.processBlock (demoBuf, none);
+        }
+    }
 
     MidiStackLensProcessor::MidiEvt e;
     while (proc.popEvent (e))
         apply (e, now);
 
     stepModel (now, dt);
+    updateAudio (dt);
 
     if (juce::jlimit (0, 3, choiceOf (pRange)) != builtRange || keyRect.getWidth() != builtWidth
         || keyRect.getX() != builtX)
@@ -1534,6 +1579,268 @@ void MidiStackView::paintVelocityPanel (juce::Graphics& g)
     }
 }
 
+// ---- 音を測る帯(F〜I) --------------------------------------------------------------
+void MidiStackView::updateAudio (double dt)
+{
+    proc.audioRing.copyLatest (ringL.data(), ringR.data(), kRingRead);
+
+    for (size_t i = 0; i < (size_t) kRingRead; ++i)
+        monoMix[i] = 0.5f * (ringL[i] + ringR[i]);
+
+    analyzer.analyse (monoMix.data(), proc.currentSampleRate(), specNow.data(), kSpecBins);
+
+    // 立ち上がりは速く、戻りはゆっくり。ピークの線はゆっくり落とす
+    const float up = 1.0f - std::exp ((float) -dt / 0.03f);
+    const float down = 1.0f - std::exp ((float) -dt / 0.14f);
+    for (size_t i = 0; i < (size_t) kSpecBins; ++i)
+    {
+        const float v = specNow[i];
+        specSmooth[i] += (v - specSmooth[i]) * (v > specSmooth[i] ? up : down);
+        specPeak[i] = std::max (specSmooth[i], specPeak[i] - 18.0f * (float) dt);
+    }
+
+    // ゴニオメーター: 小さい音でも形が見えるよう、直近の大きさに合わせて拡大する
+    float peak = 0.0f;
+    for (size_t i = (size_t) (kRingRead - kGonioLen); i < (size_t) kRingRead; ++i)
+        peak = std::max ({ peak, std::abs (ringL[i]), std::abs (ringR[i]) });
+
+    const float target = peak < 0.003f ? 1.0f : juce::jlimit (1.0f, 40.0f, 0.7f / peak);
+    gonioGain += (target - gonioGain) * (target < gonioGain ? 0.5f : 0.05f);
+}
+
+void MidiStackView::paintLoudnessPanel (juce::Graphics& g)
+{
+    auto c = paintPanel (g, panelF, 'F', "LOUDNESS", "LUFS");
+
+    const float mom = proc.loudness.momentary();
+    const float st = proc.loudness.shortTerm();
+
+    auto bar = c.removeFromBottom (8.0f);
+    c.removeFromBottom (6.0f);
+
+    auto left = c.removeFromLeft (std::floor (c.getWidth() * 0.5f));
+    auto column = [&] (juce::Rectangle<float> r, const char* label, float v, float vmax)
+    {
+        const bool silent = msl::lufsIsSilent (v);
+
+        g.setColour (theme.dim);
+        g.setFont (uiFont (10.5f));
+        g.drawText (label, r.removeFromTop (13.0f), juce::Justification::centredLeft, false);
+
+        g.setColour (silent ? theme.dim.withAlpha (0.6f) : (v > -9.0f ? theme.warn : theme.accent));
+        g.setFont (uiFont (26.0f));
+        g.drawText (silent ? juce::String ("--") : juce::String (v, 1), r.removeFromTop (30.0f),
+                    juce::Justification::centredLeft, false);
+
+        g.setColour (theme.dim);
+        g.setFont (uiFont (10.5f));
+        g.drawText (juce::String ("MAX ") + (msl::lufsIsSilent (vmax) ? juce::String ("--") : juce::String (vmax, 1)),
+                    r.removeFromTop (13.0f), juce::Justification::centredLeft, false);
+    };
+    column (left, "MOMENTARY", mom, proc.loudness.momentaryMax());
+    column (c.withTrimmedLeft (4.0f), "SHORT-TERM", st, proc.loudness.shortTermMax());
+
+    // 瞬間のメーター(-60〜0 LUFS)と、短期の目印
+    auto pos = [&] (float lufs) { return bar.getX() + juce::jlimit (0.0f, 1.0f, (lufs + 60.0f) / 60.0f) * bar.getWidth(); };
+    g.setColour (theme.faint);
+    g.fillRoundedRectangle (bar, 3.0f);
+    if (! msl::lufsIsSilent (mom))
+    {
+        g.setColour (mom > -9.0f ? theme.warn : theme.accent);
+        g.fillRoundedRectangle (bar.withRight (std::max (bar.getX() + 3.0f, pos (mom))), 3.0f);
+    }
+    if (! msl::lufsIsSilent (st))
+    {
+        g.setColour (theme.ink);
+        g.fillRect (pos (st) - 1.0f, bar.getY() - 2.0f, 2.0f, bar.getHeight() + 4.0f);
+    }
+}
+
+void MidiStackView::paintStereoPanel (juce::Graphics& g)
+{
+    auto c = paintPanel (g, panelG, 'G', "STEREO", u8 ("L / R  ·  M / S"));
+
+    const float corr = proc.stereo.correlation();
+    const float bal = proc.stereo.balance();
+
+    // ゴニオメーター(左): 縦 = 左右の合計(モノ成分)、横 = 左右の差(広がり)
+    const float side = std::min (c.getHeight(), c.getWidth() * 0.5f);
+    auto box = juce::Rectangle<float> (c.getX(), c.getY(), side, side);
+    const auto centre = box.getCentre();
+    const float radius = side * 0.5f - 1.0f;
+
+    g.setColour (theme.faint);
+    g.drawEllipse (centre.x - radius, centre.y - radius, radius * 2.0f, radius * 2.0f, 1.0f);
+    g.drawLine (centre.x, centre.y - radius, centre.x, centre.y + radius, 1.0f);
+    g.drawLine (centre.x - radius, centre.y, centre.x + radius, centre.y, 1.0f);
+    g.drawLine (centre.x - radius * 0.7071f, centre.y - radius * 0.7071f, centre.x + radius * 0.7071f,
+                centre.y + radius * 0.7071f, 1.0f);
+    g.drawLine (centre.x - radius * 0.7071f, centre.y + radius * 0.7071f, centre.x + radius * 0.7071f,
+                centre.y - radius * 0.7071f, 1.0f);
+
+    g.setColour (theme.dim);
+    g.setFont (uiFont (9.0f));
+    g.drawText ("L", juce::Rectangle<float> (box.getX(), box.getY(), 10.0f, 10.0f), juce::Justification::centred, false);
+    g.drawText ("R", juce::Rectangle<float> (box.getRight() - 10.0f, box.getY(), 10.0f, 10.0f),
+                juce::Justification::centred, false);
+
+    {
+        juce::Graphics::ScopedSaveState saved (g);
+        g.reduceClipRegion (box.toNearestInt());
+        g.setColour (theme.accent.withAlpha (0.55f));
+
+        const float k = gonioGain * radius * 0.7071f;
+        for (size_t i = (size_t) (kRingRead - kGonioLen); i < (size_t) kRingRead; ++i)
+        {
+            const float l = ringL[i], r = ringR[i];
+            g.fillRect (centre.x + (r - l) * k - 0.75f, centre.y - (l + r) * k - 0.75f, 1.5f, 1.5f);
+        }
+    }
+
+    // 右: 相関とパンのバー
+    auto right = c.withTrimmedLeft (side + 16.0f);
+    const float rowH = std::floor (right.getHeight() * 0.5f);
+
+    auto barRow = [&] (juce::Rectangle<float> r, const char* label, const juce::String& value, float v, juce::Colour fill)
+    {
+        auto head = r.removeFromTop (14.0f);
+        g.setColour (theme.dim);
+        g.setFont (uiFont (10.5f));
+        g.drawText (label, head, juce::Justification::centredLeft, false);
+        g.setColour (theme.ink);
+        g.drawText (value, head, juce::Justification::centredRight, false);
+
+        auto track = r.removeFromTop (8.0f).translated (0.0f, 4.0f);
+        g.setColour (theme.faint);
+        g.fillRoundedRectangle (track, 3.0f);
+
+        const float cx = track.getCentreX();
+        const float x = cx + juce::jlimit (-1.0f, 1.0f, v) * track.getWidth() * 0.5f;
+        g.setColour (fill);
+        g.fillRect (std::min (cx, x), track.getY(), std::max (2.0f, std::abs (x - cx)), track.getHeight());
+        g.setColour (theme.ink);
+        g.fillRect (cx - 0.5f, track.getY() - 2.0f, 1.0f, track.getHeight() + 4.0f);
+    };
+
+    juce::String corrText = (corr >= 0.0f ? "+" : "") + juce::String (corr, 2);
+    barRow (right.removeFromTop (rowH), "CORR", corrText, corr, corr < 0.0f ? theme.warn : theme.accent);
+
+    const int pct = juce::roundToInt (std::abs (bal) * 100.0f);
+    const juce::String panText = pct == 0 ? juce::String ("C") : (bal < 0.0f ? "L " : "R ") + juce::String (pct);
+    barRow (right, "PAN", panText, bal, theme.accent);
+}
+
+void MidiStackView::paintScopePanel (juce::Graphics& g)
+{
+    static const int gains[] = { 1, 2, 4, 8 };
+    const int gain = gains[juce::jlimit (0, 3, scopeGain)];
+
+    auto c = paintPanel (g, panelH, 'H', "SCOPE", u8 ("× ") + juce::String (gain) + u8 ("  ·  クリックで変更"));
+
+    const float midY = c.getCentreY();
+    const float halfH = c.getHeight() * 0.5f;
+
+    g.setColour (theme.faint);
+    g.fillRect (c.getX(), midY, c.getWidth(), 1.0f);
+    g.setColour (theme.faint.withMultipliedAlpha (0.6f));
+    g.fillRect (c.getX(), midY - halfH * 0.5f, c.getWidth(), 1.0f);
+    g.fillRect (c.getX(), midY + halfH * 0.5f, c.getWidth(), 1.0f);
+
+    // 波形が止まって見えるように、立ち上がり(0を下から上へ横切る点)から描く
+    int start = 0;
+    for (int i = 1; i < kRingRead - kScopeLen - 1; ++i)
+    {
+        if (monoMix[(size_t) i - 1] < 0.0f && monoMix[(size_t) i] >= 0.0f)
+        {
+            start = i;
+            break;
+        }
+    }
+
+    const int w = std::max (1, (int) c.getWidth());
+    auto draw = [&] (const std::vector<float>& s, juce::Colour colour)
+    {
+        g.setColour (colour);
+        for (int x = 0; x < w; ++x)
+        {
+            const int a = start + x * kScopeLen / w;
+            const int b = std::max (a + 1, start + (x + 1) * kScopeLen / w);
+            float lo = 1e9f, hi = -1e9f;
+            for (int i = a; i < b; ++i)
+            {
+                lo = std::min (lo, s[(size_t) i]);
+                hi = std::max (hi, s[(size_t) i]);
+            }
+
+            const float yTop = juce::jlimit (c.getY(), c.getBottom(), midY - hi * (float) gain * halfH);
+            const float yBot = juce::jlimit (c.getY(), c.getBottom(), midY - lo * (float) gain * halfH);
+            g.fillRect (c.getX() + (float) x, yTop, 1.0f, std::max (1.0f, yBot - yTop));
+        }
+    };
+    draw (ringR, theme.warn.withAlpha (0.55f));
+    draw (ringL, theme.accent.withAlpha (0.85f));
+}
+
+void MidiStackView::paintSpectrumPanel (juce::Graphics& g)
+{
+    auto c = paintPanel (g, panelI, 'I', "SPECTRUM", "20 Hz - 20 kHz");
+    auto freqRow = c.removeFromBottom (12.0f);
+
+    auto yOfDb = [&] (float db) { return c.getBottom() - juce::jlimit (0.0f, 1.0f, (db + 96.0f) / 96.0f) * c.getHeight(); };
+    auto xOfHz = [&] (float hz) { return c.getX() + std::log (hz / 20.0f) / std::log (1000.0f) * c.getWidth(); };
+
+    g.setColour (theme.faint);
+    for (float db : { -24.0f, -48.0f, -72.0f })
+        g.fillRect (c.getX(), yOfDb (db), c.getWidth(), 1.0f);
+
+    g.setFont (uiFont (9.0f));
+    const std::pair<float, const char*> marks[] = { { 100.0f, "100" }, { 1000.0f, "1k" }, { 10000.0f, "10k" } };
+    for (const auto& m : marks)
+    {
+        const float x = xOfHz (m.first);
+        g.setColour (theme.faint);
+        g.fillRect (x, c.getY(), 1.0f, c.getHeight());
+        g.setColour (theme.dim);
+        g.drawText (m.second, juce::Rectangle<float> (x - 14.0f, freqRow.getY(), 28.0f, freqRow.getHeight()),
+                    juce::Justification::centred, false);
+    }
+
+    juce::Graphics::ScopedSaveState saved (g);
+    g.reduceClipRegion (c.expanded (0.0f, 1.0f).toNearestInt());
+
+    juce::Path line, peaks;
+    for (int i = 0; i < kSpecBins; ++i)
+    {
+        const float x = c.getX() + ((float) i + 0.5f) / (float) kSpecBins * c.getWidth();
+        const float y = yOfDb (specSmooth[(size_t) i]);
+        const float yp = yOfDb (specPeak[(size_t) i]);
+        if (i == 0)
+        {
+            line.startNewSubPath (x, y);
+            peaks.startNewSubPath (x, yp);
+        }
+        else
+        {
+            line.lineTo (x, y);
+            peaks.lineTo (x, yp);
+        }
+    }
+
+    juce::Path fill (line);
+    fill.lineTo (c.getRight(), c.getBottom());
+    fill.lineTo (c.getX(), c.getBottom());
+    fill.closeSubPath();
+
+    g.setGradientFill (juce::ColourGradient (theme.accent.withAlpha (0.5f), 0.0f, c.getY(),
+                                             theme.accent.withAlpha (0.04f), 0.0f, c.getBottom(), false));
+    g.fillPath (fill);
+
+    g.setColour (theme.dim.withAlpha (0.75f));
+    g.strokePath (peaks, juce::PathStrokeType (1.0f));
+    g.setColour (theme.accent);
+    g.strokePath (line, juce::PathStrokeType (1.4f));
+}
+
 // ---- 全体 ----------------------------------------------------------------------------
 void MidiStackView::paint (juce::Graphics& g)
 {
@@ -1554,6 +1861,14 @@ void MidiStackView::paint (juce::Graphics& g)
     paintHarmonyPanel (g);
     paintProgressionPanel (g, now);
     paintVelocityPanel (g);
+
+    if (! offline)
+    {
+        paintLoudnessPanel (g);
+        paintStereoPanel (g);
+        paintScopePanel (g);
+        paintSpectrumPanel (g);
+    }
 }
 
 // =====================================================================================
@@ -1608,8 +1923,8 @@ MidiStackLensEditor::MidiStackLensEditor (MidiStackLensProcessor& p)
     applyTheme (view.isDark());
 
     setResizable (true, true);
-    setResizeLimits (960, 620, 2600, 1600);
-    setSize (1040, 780);
+    setResizeLimits (960, 750, 2600, 1700);
+    setSize (1040, 920);
 }
 
 MidiStackLensEditor::~MidiStackLensEditor()

@@ -18,6 +18,11 @@
 //   C  HARMONY / CIRCLE  五度圏、音名の出現量、推定キー
 //   D  PROGRESSION       コード進行の履歴(クリックでコピー)
 //   E  VELOCITY          押さえた音ごとの強さのバランス
+// 入ってきた音を測る帯(下。動画の書き出しには入らない):
+//   F  LOUDNESS          ラウドネス(瞬間 / 短期 と最大。クリックで最大をリセット)
+//   G  STEREO            ゴニオメーター、左右の相関、パン
+//   H  SCOPE             波形(クリックで拡大率を切り替え)
+//   I  SPECTRUM          スペクトラム(ピークの線つき)
 class VideoExporter;
 
 class MidiStackView : public juce::Component, private juce::Timer
@@ -138,6 +143,13 @@ private:
     void paintProgressionPanel (juce::Graphics&, double now);
     void paintVelocityPanel (juce::Graphics&);
 
+    // ---- 音を測る帯(F〜I) ----
+    void updateAudio (double dt);
+    void paintLoudnessPanel (juce::Graphics&);
+    void paintStereoPanel (juce::Graphics&);
+    void paintScopePanel (juce::Graphics&);
+    void paintSpectrumPanel (juce::Graphics&);
+
     MidiStackLensProcessor& proc;
     const bool offline;
     const msl::Recording* offRec = nullptr;
@@ -191,8 +203,21 @@ private:
     double demoStart = 0.0;
     int demoStep = -1;
 
+    // 音の解析(画面側)。processor の SampleRing から、60Hz で最新の音を読む
+    static constexpr int kRingRead = msl::SpectrumAnalyzer::kFft;  // 4096
+    static constexpr int kSpecBins = 96;
+    static constexpr int kScopeLen = 2048;   // 波形に出すサンプル数(48kHzで約43ms)
+    static constexpr int kGonioLen = 1024;
+    std::vector<float> ringL, ringR, monoMix;
+    msl::SpectrumAnalyzer analyzer;
+    std::array<float, kSpecBins> specNow {}, specSmooth {}, specPeak {};
+    float gonioGain = 1.0f;
+    juce::AudioBuffer<float> demoBuf;  // MSL_DEMO=1 のときだけ使う
+    int scopeGain = 0;  // 0..3 → ×1 ×2 ×4 ×8
+
     // レイアウト
     juce::Rectangle<float> titleRect, panelA, panelB, panelC, panelD, panelE;
+    juce::Rectangle<float> panelF, panelG, panelH, panelI;
     juce::Rectangle<float> rollRect, keyRect;
     juce::Rectangle<float> copyChip, clearChip;
     juce::Rectangle<float> recChip, followChip, midChip, mp4Chip;
